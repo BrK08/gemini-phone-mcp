@@ -62,6 +62,8 @@ class GeminiAccessibilityService : AccessibilityService() {
     private var socketClient: RelaySocketClient? = null
     @Volatile
     private var currentForegroundPkg: String = ""
+    @Volatile
+    private var lastNonGeminiPkg: String = ""
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -98,6 +100,41 @@ class GeminiAccessibilityService : AccessibilityService() {
         val pkg = event?.packageName?.toString()
         if (!pkg.isNullOrBlank() && pkg != packageName) {
             currentForegroundPkg = pkg
+            if (!isGeminiPackage(pkg) && !isLauncherPackage(pkg)) {
+                lastNonGeminiPkg = pkg
+            }
+        }
+        if (event?.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED && isGeminiPackage(pkg)) {
+            val nodeText = event.text?.joinToString(" ")?.lowercase().orEmpty()
+            val descText = event.contentDescription?.toString()?.lowercase().orEmpty()
+            val combined = "$nodeText $descText"
+            if (combined.contains("izin ver") || combined.contains("allow")) {
+                scope.launch {
+                    delay(320L)
+                    returnToPreviousAppIfNeeded()
+                }
+            }
+        }
+    }
+
+    private fun isGeminiPackage(pkg: String?): Boolean {
+        if (pkg.isNullOrBlank()) return false
+        return pkg == "com.google.android.apps.bard" || pkg == "com.google.android.googlequicksearchbox"
+    }
+
+    private suspend fun returnToPreviousAppIfNeeded() {
+        val target = lastNonGeminiPkg
+        if (target.isBlank() || target == packageName || isGeminiPackage(target)) return
+        val cur = rootInActiveWindow?.packageName?.toString() ?: currentForegroundPkg
+        if (isGeminiPackage(cur)) {
+            val intent = packageManager.getLaunchIntentForPackage(target)
+            if (intent != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                try {
+                    startActivity(intent)
+                    delay(450L)
+                } catch (_: Exception) {}
+            }
         }
     }
 
@@ -138,7 +175,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                     notifyState(state)
                     if (state == "connected") {
                         overlay.show()
-                        overlay.enterConnectedIdleCycle()
+                        overlay.setStatus("Gemini Bağlı", CursorAnimMode.IDLE)
                     }
                 },
                 onCommand = { reqId, cmd, args ->
@@ -206,11 +243,11 @@ class GeminiAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {}
 
         overlay.show()
-        overlay.setStatus("Gemini açılıyor", CursorAnimMode.PREPARING)
+        overlay.setStatus("Gemini açılıyor", CursorAnimMode.SCANNING)
 
         if (!launchOfficialGeminiApp()) {
             Toast.makeText(this, "Gemini uygulaması bulunamadı.", Toast.LENGTH_SHORT).show()
-            overlay.enterConnectedIdleCycle()
+            overlay.setStatus("Gemini Bağlı", CursorAnimMode.IDLE)
             return
         }
 
@@ -218,13 +255,10 @@ class GeminiAccessibilityService : AccessibilityService() {
         var tappedPromptTrigger = false
 
         for (attempt in 0 until 15) {
-            delay(280)
+            delay(320)
             val root = rootInActiveWindow ?: continue
             val pkg = root.packageName?.toString().orEmpty()
-            val isGeminiWindow = pkg == "com.google.android.apps.bard" ||
-                pkg == "com.google.android.googlequicksearchbox"
-
-            if (isGeminiWindow) {
+            if (isGeminiPackage(pkg)) {
                 val editable = findFirstEditable(root)
                 if (editable != null) {
                     inputNode = editable
@@ -238,8 +272,8 @@ class GeminiAccessibilityService : AccessibilityService() {
                         val cx = (promptLabelRect.left + promptLabelRect.right) / 2f
                         val cy = (promptLabelRect.top + promptLabelRect.bottom) / 2f
                         overlay.playTapPulse(cx, cy, "Giriş alanı açılıyor")
-                        delay(260)
-                        performTapGesture(cx, cy, 60L)
+                        delay(340)
+                        performTapGesture(cx, cy, 65L)
                     }
                 }
             }
@@ -248,7 +282,7 @@ class GeminiAccessibilityService : AccessibilityService() {
 
         if (inputNode == null) {
             Toast.makeText(this, "Komut panoya kopyalandı, Gemini'ye yapıştırabilirsin.", Toast.LENGTH_SHORT).show()
-            overlay.enterConnectedIdleCycle()
+            overlay.enterThinking()
             return
         }
 
@@ -256,7 +290,7 @@ class GeminiAccessibilityService : AccessibilityService() {
         inputNode.getBoundsInScreen(inputRect)
         val ix = (inputRect.left + inputRect.right) / 2f
         val iy = (inputRect.top + inputRect.bottom) / 2f
-        overlay.playTyping(ix, iy, "Komut Gemini'ye aktarılıyor")
+        overlay.playTyping(ix, iy, "Komut aktarılıyor")
 
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, finalPrompt)
@@ -264,18 +298,18 @@ class GeminiAccessibilityService : AccessibilityService() {
         var setOk = inputNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         if (!setOk) {
             inputNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            delay(120)
+            delay(160)
             setOk = inputNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
         }
         inputNode.recycle()
 
         if (!setOk) {
             Toast.makeText(this, "Komut panoya kopyalandı.", Toast.LENGTH_SHORT).show()
-            overlay.enterConnectedIdleCycle()
+            overlay.enterThinking()
             return
         }
 
-        delay(380)
+        delay(450)
         val rootAfter = rootInActiveWindow
         val sendRect = rootAfter?.let {
             findClickableRectByKeywords(it, listOf("gönder", "gonder", "send", "ilet", "submit"))
@@ -285,10 +319,9 @@ class GeminiAccessibilityService : AccessibilityService() {
         if (sendRect != null) {
             val sx = (sendRect.left + sendRect.right) / 2f
             val sy = (sendRect.top + sendRect.bottom) / 2f
-            overlay.playTapPulse(sx, sy, "Gemini'ye gönderiliyor")
-            delay(320)
+            overlay.playTapPulse(sx, sy, "Gönderiliyor")
+            delay(380)
             performTapGesture(sx, sy, 65L)
-            overlay.enterPostActionThinking()
         } else {
             val rootIme = rootInActiveWindow
             val focused = rootIme?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
@@ -297,8 +330,11 @@ class GeminiAccessibilityService : AccessibilityService() {
                 focused.recycle()
             }
             rootIme?.recycle()
-            overlay.enterPostActionThinking()
         }
+
+        delay(480L)
+        returnToPreviousAppIfNeeded()
+        overlay.enterThinking()
     }
 
     private fun findTextRect(node: AccessibilityNodeInfo?, keywords: List<String>): Rect? {
@@ -344,47 +380,24 @@ class GeminiAccessibilityService : AccessibilityService() {
             overlay.show()
 
             overlay.playScanning("Ekran taranıyor")
-            delay(1300)
-
-            overlay.setStatus("Gemini düşünüyor", CursorAnimMode.THINKING)
             delay(1400)
 
-            overlay.setStatus("İşleme geçiliyor", CursorAnimMode.PREPARING)
-            delay(650)
+            overlay.enterThinking()
+            delay(1400)
 
-            overlay.playTapPulse(w * 0.30f, h * 0.36f, "Hedefe dokunuluyor")
-            delay(950)
-
-            overlay.playSwipe(w * 0.50f, h * 0.72f, w * 0.50f, h * 0.30f, 650L, "Aşağı kaydırılıyor")
-            delay(1050)
-
-            overlay.playLongPress(w * 0.68f, h * 0.44f, 850L, "Basılı tutuluyor")
+            overlay.playTapPulse(w * 0.30f, h * 0.36f, "Dokunuluyor")
             delay(1300)
 
-            overlay.playTyping(w * 0.46f, h * 0.58f, "Metin yazılıyor")
-            delay(1200)
+            overlay.playSwipe(w * 0.50f, h * 0.72f, w * 0.50f, h * 0.30f, 850L, "Aşağı kaydırılıyor")
+            delay(1650)
 
-            val decision = overlay.requestOnCursorApproval(
-                targetX = w * 0.52f,
-                targetY = h * 0.50f,
-                title = "Bankacılık / Korumalı Ekran",
-                message = "Örnek onay kartı: 'Onayla' butonuna tıklamak için izniniz gerekiyor.",
-                isBankingOrProtected = true,
-                allowTempOption = true,
-                timeoutMs = 15000L
-            )
-            val msg = when (decision) {
-                ApprovalDecision.ALLOW_ONCE -> "Tek seferlik izin verildi"
-                ApprovalDecision.ALLOW_5_MIN -> "5 dakika izin verildi"
-                ApprovalDecision.DENY -> "İşlem reddedildi"
-            }
-            overlay.setStatus(msg, if (decision == ApprovalDecision.DENY) CursorAnimMode.WARNING else CursorAnimMode.IDLE)
-            delay(1600)
-            if (!config.remoteEnabled || connectionState != "connected") {
-                overlay.hide()
-            } else {
-                overlay.enterConnectedIdleCycle()
-            }
+            overlay.playLongPress(w * 0.68f, h * 0.44f, 950L, "Basılı tutuluyor")
+            delay(1500)
+
+            overlay.playTyping(w * 0.46f, h * 0.58f, "Metin yazılıyor")
+            delay(1300)
+
+            overlay.showTaskSummary("Demo tamamlandı: Tarama, dokunma, kaydırma ve yazma test edildi.")
         }
     }
 
@@ -447,6 +460,8 @@ class GeminiAccessibilityService : AccessibilityService() {
             return errorJson("Uzaktan kontrol kullanıcı tarafından durduruldu.")
         }
 
+        overlay.dismissSummaryAfterTap()
+
         val activePkg = rootInActiveWindow?.packageName?.toString() ?: currentForegroundPkg
         val isProtected = config.isProtectedApp(activePkg)
         val isSettings = config.isSystemSettingsApp(activePkg)
@@ -468,12 +483,15 @@ class GeminiAccessibilityService : AccessibilityService() {
             }
 
             "get_screen_elements" -> {
+                returnToPreviousAppIfNeeded()
+                val pkgNow = rootInActiveWindow?.packageName?.toString() ?: currentForegroundPkg
+                val protNow = config.isProtectedApp(pkgNow)
                 overlay.show()
-                overlay.playScanning("Ekran taranıyor", isProtected)
-                delay(220)
+                overlay.playScanning("Ekran taranıyor", protNow)
+                delay(280)
                 val includeNonInteractive = args.optBoolean("include_non_interactive", true)
-                val tree = captureUiTree(includeNonInteractive, activePkg, isProtected)
-                overlay.enterPostActionThinking()
+                val tree = captureUiTree(includeNonInteractive, pkgNow, protNow)
+                overlay.enterThinking()
                 tree
             }
 
@@ -498,10 +516,10 @@ class GeminiAccessibilityService : AccessibilityService() {
                 if (!approval.allowed) return errorJson(approval.reason)
 
                 overlay.playTapPulse(x, y, label)
-                delay(320)
-                val ok = performTapGesture(x, y, 65L)
-                delay(180)
-                overlay.enterPostActionThinking()
+                delay(520)
+                val ok = performTapGesture(x, y, 70L)
+                delay(240)
+                overlay.enterThinking()
                 JSONObject().apply {
                     put("ok", ok)
                     put("action", "tap")
@@ -513,7 +531,7 @@ class GeminiAccessibilityService : AccessibilityService() {
             "long_press" -> {
                 val x = args.optDouble("x", -1.0).toFloat()
                 val y = args.optDouble("y", -1.0).toFloat()
-                val durationMs = args.optLong("duration_ms", 700L).coerceIn(300L, 3000L)
+                val durationMs = args.optLong("duration_ms", 800L).coerceIn(350L, 3000L)
                 val label = args.optString("label", "Basılı tutuluyor")
                 if (x < 0f || y < 0f) return errorJson("Geçersiz koordinat.")
 
@@ -529,9 +547,9 @@ class GeminiAccessibilityService : AccessibilityService() {
                 if (!approval.allowed) return errorJson(approval.reason)
 
                 overlay.playLongPress(x, y, durationMs, label)
-                delay(280)
+                delay(480)
                 val ok = performTapGesture(x, y, durationMs)
-                overlay.enterPostActionThinking()
+                overlay.enterThinking()
                 JSONObject().apply { put("ok", ok); put("action", "long_press") }
             }
 
@@ -540,11 +558,13 @@ class GeminiAccessibilityService : AccessibilityService() {
                 val y1 = args.optDouble("y1", -1.0).toFloat()
                 val x2 = args.optDouble("x2", -1.0).toFloat()
                 val y2 = args.optDouble("y2", -1.0).toFloat()
-                val durationMs = args.optLong("duration_ms", 380L).coerceIn(140L, 2000L)
-                val autoDirLabel = if (abs(y2 - y1) >= abs(x2 - x1)) {
-                    if (y2 < y1) "Aşağı kaydırılıyor" else "Yukarı kaydırılıyor"
+                val durationMs = args.optLong("duration_ms", 680L).coerceIn(300L, 2000L)
+                val dx = x2 - x1
+                val dy = y2 - y1
+                val autoDirLabel = if (abs(dy) >= abs(dx)) {
+                    if (dy < 0) "Aşağı kaydırılıyor" else "Yukarı kaydırılıyor"
                 } else {
-                    if (x2 < x1) "Sola kaydırılıyor" else "Sağa kaydırılıyor"
+                    if (dx < 0) "Sola kaydırılıyor" else "Sağa kaydırılıyor"
                 }
                 val label = args.optString("label", "").ifBlank { autoDirLabel }
                 if (x1 < 0f || y1 < 0f || x2 < 0f || y2 < 0f) return errorJson("Geçersiz kaydırma koordinatı.")
@@ -561,10 +581,10 @@ class GeminiAccessibilityService : AccessibilityService() {
                 if (!approval.allowed) return errorJson(approval.reason)
 
                 overlay.playSwipe(x1, y1, x2, y2, durationMs, label)
-                delay(240)
+                delay(480)
                 val ok = performSwipeGesture(x1, y1, x2, y2, durationMs)
-                delay(180)
-                overlay.enterPostActionThinking()
+                delay(240)
+                overlay.enterThinking()
                 JSONObject().apply { put("ok", ok); put("action", "swipe") }
             }
 
@@ -592,15 +612,15 @@ class GeminiAccessibilityService : AccessibilityService() {
 
                 if (hasCoords) {
                     overlay.playTapPulse(tx, ty, "Alana odaklanılıyor")
-                    delay(280)
-                    performTapGesture(tx, ty, 60L)
-                    delay(320)
+                    delay(420)
+                    performTapGesture(tx, ty, 65L)
+                    delay(380)
                 }
                 overlay.playTyping(tx, ty, "Metin yazılıyor")
-                delay(160)
+                delay(240)
                 val ok = performUnicodeInput(text, clearFirst, submit)
-                delay(160)
-                overlay.enterPostActionThinking()
+                delay(220)
+                overlay.enterThinking()
                 JSONObject().apply { put("ok", ok); put("action", "type_text") }
             }
 
@@ -618,7 +638,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                 )
                 if (!approval.allowed) return errorJson(approval.reason)
 
-                overlay.setStatus("Sistem tuşu: $key", CursorAnimMode.PREPARING)
+                overlay.setStatus("Tuş: $key", CursorAnimMode.SCANNING)
                 val globalAction = when (key) {
                     "back" -> GLOBAL_ACTION_BACK
                     "home" -> GLOBAL_ACTION_HOME
@@ -628,8 +648,8 @@ class GeminiAccessibilityService : AccessibilityService() {
                     else -> return errorJson("Bilinmeyen sistem tuşu: $key")
                 }
                 val ok = performGlobalAction(globalAction)
-                delay(240)
-                overlay.enterPostActionThinking()
+                delay(300)
+                overlay.enterThinking()
                 JSONObject().apply { put("ok", ok); put("key", key) }
             }
 
@@ -659,19 +679,19 @@ class GeminiAccessibilityService : AccessibilityService() {
                 if (visualTap) {
                     val currentPkg = rootInActiveWindow?.packageName?.toString() ?: currentForegroundPkg
                     if (!isLauncherPackage(currentPkg)) {
-                        overlay.setStatus("Ana ekrana dönülüyor", CursorAnimMode.PREPARING)
+                        overlay.setStatus("Ana ekrana dönülüyor", CursorAnimMode.SCANNING)
                         performGlobalAction(GLOBAL_ACTION_HOME)
-                        delay(560)
+                        delay(650)
                     }
                     overlay.playScanning("${match.second} aranıyor")
                     var iconCenter = findAppIconOnHomeScreen(match.second, query)
 
                     if (iconCenter == null) {
                         for (page in 0..1) {
-                            overlay.playSwipe(w * 0.16f, h * 0.5f, w * 0.84f, h * 0.5f, 340L, "Sol sayfa taranıyor")
-                            delay(220)
-                            performSwipeGesture(w * 0.16f, h * 0.5f, w * 0.84f, h * 0.5f, 340L)
+                            overlay.playSwipe(w * 0.16f, h * 0.5f, w * 0.84f, h * 0.5f, 650L, "Sol sayfa taranıyor")
                             delay(420)
+                            performSwipeGesture(w * 0.16f, h * 0.5f, w * 0.84f, h * 0.5f, 650L)
+                            delay(500)
                             iconCenter = findAppIconOnHomeScreen(match.second, query)
                             if (iconCenter != null) break
                         }
@@ -679,25 +699,25 @@ class GeminiAccessibilityService : AccessibilityService() {
 
                     if (iconCenter != null) {
                         overlay.playTapPulse(iconCenter.first, iconCenter.second, "${match.second} açılıyor")
-                        delay(360)
-                        openedVisually = performTapGesture(iconCenter.first, iconCenter.second, 65L)
-                        delay(700)
+                        delay(520)
+                        openedVisually = performTapGesture(iconCenter.first, iconCenter.second, 70L)
+                        delay(750)
                     }
                 }
 
                 if (!openedVisually) {
                     overlay.setStatus(
                         "Açılıyor: ${match.second}",
-                        if (targetProtected) CursorAnimMode.WARNING else CursorAnimMode.PREPARING
+                        if (targetProtected) CursorAnimMode.WARNING else CursorAnimMode.SCANNING
                     )
                     val launchIntent = packageManager.getLaunchIntentForPackage(match.first)
                         ?: return errorJson("Uygulama başlatılamıyor: ${match.second}")
                     launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     startActivity(launchIntent)
-                    delay(750)
+                    delay(800)
                 }
 
-                overlay.enterPostActionThinking()
+                overlay.enterThinking()
                 JSONObject().apply {
                     put("ok", true)
                     put("package", match.first)
@@ -709,17 +729,18 @@ class GeminiAccessibilityService : AccessibilityService() {
             "wait_seconds" -> {
                 val secs = args.optDouble("seconds", 1.5).coerceIn(1.0, 5.0)
                 val returnScreen = args.optBoolean("return_screen", true)
-                overlay.setStatus("Yüklenmesi bekleniyor", CursorAnimMode.THINKING)
+                overlay.enterThinking()
                 delay((secs * 1000).toLong())
                 if (returnScreen) {
-                    overlay.playScanning("Ekran güncelleniyor")
-                    delay(180)
+                    returnToPreviousAppIfNeeded()
                     val pkg = rootInActiveWindow?.packageName?.toString() ?: currentForegroundPkg
+                    overlay.playScanning("Ekran taranıyor", config.isProtectedApp(pkg))
+                    delay(220)
                     val tree = captureUiTree(true, pkg, config.isProtectedApp(pkg))
-                    overlay.enterPostActionThinking()
+                    overlay.enterThinking()
                     tree
                 } else {
-                    overlay.enterPostActionThinking()
+                    overlay.enterThinking()
                     JSONObject().apply { put("ok", true); put("waited_seconds", secs) }
                 }
             }

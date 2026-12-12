@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const SERVER_INFO = { name: "gemini-phone-mcp", version: "1.3.0" };
+const SERVER_INFO = { name: "gemini-phone-mcp", version: "1.3.1" };
 const RETRYABLE_CMDS = new Set(["get_device_status", "get_screen_elements", "wait_seconds", "phone_read"]);
 
 const TOOLS = [

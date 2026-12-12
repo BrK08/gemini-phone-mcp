@@ -69,6 +69,7 @@ enum class CursorAnimMode {
     SCROLL_UP,
     SWIPE_HORIZ,
     TYPING,
+    COMPLETED,
     SUMMARY,
     WARNING
 }
@@ -100,7 +101,7 @@ class GeminiCursorOverlay(
     private var summaryDismissRunnable: Runnable? = null
     private var summaryTapDismissRunnable: Runnable? = null
 
-    private val idleHideTimeoutMs = 18000L
+    private val idleHideTimeoutMs = 15000L
 
     var onSendToOfficialGemini: ((prompt: String, prependMcp: Boolean) -> Unit)? = null
     var onLaunchNativeGeminiVoice: (() -> Unit)? = null
@@ -581,18 +582,18 @@ class GeminiCursorOverlay(
             }
 
             chipsRow.addView(makeQuickChip("Ekranı incele") {
-                val mcp = isMcpPrefixEnabled?.invoke() ?: false
+                val mcp = isMcpPrefixEnabled?.invoke() ?: true
                 closeQuickBar()
                 onSendToOfficialGemini?.invoke("Şu anki ekranımı oku ve ne gördüğünü özetle.", mcp)
             })
 
             chipsRow.addView(makeQuickChip("Spotify'ı aç") {
-                val mcp = isMcpPrefixEnabled?.invoke() ?: false
+                val mcp = isMcpPrefixEnabled?.invoke() ?: true
                 closeQuickBar()
                 onSendToOfficialGemini?.invoke("Spotify'ı aç ve beğenilen şarkılarımdan ilk 10 tanesini söyle.", mcp)
             })
 
-            var mcpOn = isMcpPrefixEnabled?.invoke() ?: false
+            var mcpOn = isMcpPrefixEnabled?.invoke() ?: true
             lateinit var mcpChip: TextView
             mcpChip = makeQuickChip(if (mcpOn) "@MCP Açık" else "@MCP", mcpOn) {
                 mcpOn = !mcpOn
@@ -692,7 +693,7 @@ class GeminiCursorOverlay(
                     onLaunchNativeGeminiVoice?.invoke()
                     return
                 }
-                val mcp = isMcpPrefixEnabled?.invoke() ?: false
+                val mcp = isMcpPrefixEnabled?.invoke() ?: true
                 closeQuickBar()
                 onSendToOfficialGemini?.invoke(prompt, mcp)
             }
@@ -1066,70 +1067,37 @@ class GeminiCursorOverlay(
         armIdleAutoHide()
     }
 
+    // Ekranı dolduran ayrı "Durdur" butonu yerine sade bir acil durdurma noktası
     private fun showKillSwitch() {
         if (killSwitchView != null || !canDrawOverlays()) return
-        val pill = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = ContextCompat.getDrawable(context, R.drawable.bg_kill_pill)
-            setPadding(dp(10), dp(7), dp(12), dp(7))
-            elevation = dp(8).toFloat()
+        val dotBtn = View(context).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#33F87171"))
+                setStroke(dp(1), Color.parseColor("#99F87171"))
+            }
+            alpha = 0.72f
         }
-        val stopIcon = ImageView(context).apply {
-            setImageResource(R.drawable.ic_stop)
-            layoutParams = LinearLayout.LayoutParams(dp(13), dp(13)).apply { marginEnd = dp(6) }
-        }
-        val label = TextView(context).apply {
-            text = "Durdur"
-            setTextColor(Color.parseColor("#FCA5A5"))
-            textSize = 11.5f
-            setTypeface(Typeface.DEFAULT_BOLD)
-        }
-        pill.addView(stopIcon)
-        pill.addView(label)
 
+        val size = dp(18)
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            size,
+            size,
             overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
-            x = dp(10)
-            y = (screenHeight * 0.24f).toInt()
+            x = dp(6)
+            y = (screenHeight * 0.16f).toInt()
         }
 
-        var initialY = 0
-        var initialTouchY = 0f
-        var moved = false
-        pill.setOnTouchListener { _, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    initialY = params.y
-                    initialTouchY = event.rawY
-                    moved = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dy = (event.rawY - initialTouchY).toInt()
-                    if (abs(dy) > dp(6)) moved = true
-                    params.y = (initialY + dy).coerceIn(dp(48), max(dp(48), screenHeight - dp(120)))
-                    try { wm.updateViewLayout(pill, params) } catch (_: Exception) {}
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) onKillSwitch()
-                    true
-                }
-                else -> false
-            }
-        }
+        dotBtn.setOnClickListener { onKillSwitch() }
 
         try {
-            wm.addView(pill, params)
-            killSwitchView = pill
+            wm.addView(dotBtn, params)
+            killSwitchView = dotBtn
         } catch (_: Exception) {}
     }
 
@@ -1258,6 +1226,7 @@ class GeminiCursorOverlay(
         private var swipeAngleRad = 0f
         private var swipeActive = false
         private var swipeProgress = 0f
+        private var tickDrawProgress = 0f
 
         private var clockPhase = 0f
 
@@ -1281,6 +1250,7 @@ class GeminiCursorOverlay(
 
         private val starPath = Path()
         private val scrollIconPath = Path()
+        private val checkPath = Path()
         private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val shapeStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1357,16 +1327,32 @@ class GeminiCursorOverlay(
                 longPressProgress = 0f
                 starScale = 1f
             }
+            if (mode != CursorAnimMode.COMPLETED) {
+                tickDrawProgress = 0f
+            }
             invalidate()
         }
 
         fun setSummary(summary: String) {
-            statusText = "Özet"
-            animMode = CursorAnimMode.SUMMARY
+            statusText = "Tamamlandı"
+            animMode = CursorAnimMode.COMPLETED
             swipeActive = false
             longPressActive = false
             longPressProgress = 0f
             starScale = 1f
+            tickDrawProgress = 0f
+
+            actionAnimator?.cancel()
+            actionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 380L
+                interpolator = DecelerateInterpolator()
+                addUpdateListener { anim ->
+                    tickDrawProgress = anim.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+
             val words = summary.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
             val maxCharsPerLine = 34
             val l1 = StringBuilder()
@@ -1404,6 +1390,7 @@ class GeminiCursorOverlay(
             longPressActive = false
             longPressProgress = 0f
             starScale = 1f
+            tickDrawProgress = 0f
             invalidate()
         }
 
@@ -1427,6 +1414,7 @@ class GeminiCursorOverlay(
             longPressActive = false
             longPressProgress = 0f
             starScale = 1f
+            tickDrawProgress = 0f
 
             val startX = curX
             val startY = curY
@@ -1605,6 +1593,7 @@ class GeminiCursorOverlay(
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val isWarn = animMode == CursorAnimMode.WARNING
+            val isCompleted = animMode == CursorAnimMode.COMPLETED
             val isScrollShape = animMode == CursorAnimMode.SCROLL_DOWN ||
                 animMode == CursorAnimMode.SCROLL_UP ||
                 animMode == CursorAnimMode.SWIPE_HORIZ
@@ -1675,13 +1664,17 @@ class GeminiCursorOverlay(
                 }
             }
 
-            val breath = if (longPressActive) 1f else 1f + 0.05f * sin(clockPhase)
+            val breath = if (longPressActive || isCompleted) 1f else 1f + 0.05f * sin(clockPhase)
             val haloRadius = (if (longPressActive) 28f + 5f * longPressProgress else 23f) * density * breath
             glowPaint.shader = RadialGradient(
                 curX, curY, haloRadius,
                 intArrayOf(
-                    if (isWarn) Color.argb(135, 245, 158, 11) else Color.argb(120, 139, 92, 246),
-                    if (isWarn) Color.argb(45, 239, 68, 68) else Color.argb(45, 56, 189, 248),
+                    if (isCompleted) Color.argb(135, 52, 211, 153)
+                    else if (isWarn) Color.argb(135, 245, 158, 11)
+                    else Color.argb(120, 139, 92, 246),
+                    if (isCompleted) Color.argb(45, 16, 185, 129)
+                    else if (isWarn) Color.argb(45, 239, 68, 68)
+                    else Color.argb(45, 56, 189, 248),
                     Color.TRANSPARENT
                 ),
                 floatArrayOf(0f, 0.55f, 1f),
@@ -1689,7 +1682,39 @@ class GeminiCursorOverlay(
             )
             canvas.drawCircle(curX, curY, haloRadius, glowPaint)
 
-            if (isScrollShape) {
+            if (isCompleted) {
+                val badgeR = 16.5f * density
+                trailPaint.color = Color.parseColor("#E6102A22")
+                canvas.drawCircle(curX, curY, badgeR, trailPaint)
+
+                shapeStrokePaint.shader = null
+                shapeStrokePaint.color = Color.parseColor("#34D399")
+                shapeStrokePaint.strokeWidth = 2.2f * density
+                canvas.drawCircle(curX, curY, badgeR, shapeStrokePaint)
+
+                val p1x = curX - 6.5f * density
+                val p1y = curY + 0.5f * density
+                val p2x = curX - 1.5f * density
+                val p2y = curY + 5.5f * density
+                val p3x = curX + 7.5f * density
+                val p3y = curY - 5.0f * density
+
+                val prog = tickDrawProgress.coerceIn(0f, 1f)
+                checkPath.reset()
+                if (prog <= 0.42f) {
+                    val t = prog / 0.42f
+                    checkPath.moveTo(p1x, p1y)
+                    checkPath.lineTo(p1x + (p2x - p1x) * t, p1y + (p2y - p1y) * t)
+                } else {
+                    val t = (prog - 0.42f) / 0.58f
+                    checkPath.moveTo(p1x, p1y)
+                    checkPath.lineTo(p2x, p2y)
+                    checkPath.lineTo(p2x + (p3x - p2x) * t, p2y + (p3y - p2y) * t)
+                }
+                shapeStrokePaint.color = Color.parseColor("#A7F3D0")
+                shapeStrokePaint.strokeWidth = 2.8f * density
+                canvas.drawPath(checkPath, shapeStrokePaint)
+            } else if (isScrollShape) {
                 val wHalf = 11f * density
                 val hHalf = 18f * density
                 scrollTrackRect.set(curX - wHalf, curY - hHalf, curX + wHalf, curY + hHalf)
@@ -1757,7 +1782,7 @@ class GeminiCursorOverlay(
             }
 
             if (width > 0 && height > 0) {
-                if (animMode == CursorAnimMode.SUMMARY && summaryLine1.isNotBlank()) {
+                if (isCompleted && summaryLine1.isNotBlank()) {
                     val line1W = summaryPaint.measureText(summaryLine1)
                     val line2W = if (summaryLine2.isNotBlank()) summaryPaint.measureText(summaryLine2) else 0f
                     val contentW = max(line1W, line2W)
@@ -1769,7 +1794,7 @@ class GeminiCursorOverlay(
                     val by = (height - boxH - 96f * density).coerceIn(48f * density, max(48f * density, height - boxH - 48f * density))
 
                     pillRect.set(bx, by, bx + boxW, by + boxH)
-                    pillBorderPaint.color = Color.parseColor("#668AB4F8")
+                    pillBorderPaint.color = Color.parseColor("#8834D399")
                     canvas.drawRoundRect(pillRect, 14f * density, 14f * density, pillBgPaint)
                     canvas.drawRoundRect(pillRect, 14f * density, 14f * density, pillBorderPaint)
 

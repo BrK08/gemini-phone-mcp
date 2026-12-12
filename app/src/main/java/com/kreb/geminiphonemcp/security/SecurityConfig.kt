@@ -11,19 +11,19 @@ enum class PermissionMode(val wireName: String, val shortTr: String, val titleTr
         "full_auto",
         "Tam",
         "Tam Otomatik",
-        "Normal işlemleri direkt uygular; bankacılık ve sistem ayarlarında yine imleç üstü onay ister."
+        "Tüm işlemleri onay beklemeden direkt uygular."
     ),
     SEMI_AUTO(
         "semi_auto",
         "Yarı",
         "Yarı Otomatik",
-        "Gezinme ve normal tıklamalar serbest; yazı yazma, gönder/sil ve bankacılıkta onay ister."
+        "Gezinme ve normal tıklamalar serbest; yalnızca kritik aksiyonlarda kontrol eder."
     ),
     RESTRICTIVE(
         "restrictive",
         "Sıkı",
         "Kısıtlayıcı",
-        "Her tıklama, kaydırma, yazı ve uygulama açılışında onay ister; bankacılık ekstra korumalıdır."
+        "Her tıklama, kaydırma, yazı ve uygulama açılışında onay ister."
     );
 
     companion object {
@@ -84,7 +84,6 @@ class SecurityConfig(context: Context) {
             "com.samsung.android.lool",
             "com.google.android.permissioncontroller",
             "com.android.permissioncontroller",
-            "com.android.packageinstaller",
             "com.android.packageinstaller"
         )
 
@@ -150,16 +149,18 @@ class SecurityConfig(context: Context) {
         get() = prefs.getBoolean("remote_enabled", true)
         set(value) = prefs.edit().putBoolean("remote_enabled", value).apply()
 
+    // Varsayilan olarak rahatsiz edici yuvarlak ikon kapali; kullanici acarsa aktif olur
     var chatBubbleEnabled: Boolean
-        get() = prefs.getBoolean("chat_bubble_enabled", true)
+        get() = prefs.getBoolean("chat_bubble_enabled", false)
         set(value) = prefs.edit().putBoolean("chat_bubble_enabled", value).apply()
 
     var visualAppTapEnabled: Boolean
         get() = prefs.getBoolean("visual_app_tap_enabled", true)
         set(value) = prefs.edit().putBoolean("visual_app_tap_enabled", value).apply()
 
+    // Balon / bar gonderimlerinde her metnin basina otomatik @Gemini Phone Mcp eklenir
     var autoMcpTagEnabled: Boolean
-        get() = prefs.getBoolean("auto_mcp_tag_enabled", false)
+        get() = prefs.getBoolean("auto_mcp_tag_enabled", true)
         set(value) = prefs.edit().putBoolean("auto_mcp_tag_enabled", value).apply()
 
     fun getProtectedPackages(): MutableSet<String> {

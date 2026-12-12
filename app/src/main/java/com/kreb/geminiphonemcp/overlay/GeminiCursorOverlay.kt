@@ -1,5 +1,7 @@
 package com.kreb.geminiphonemcp.overlay
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
@@ -9,6 +11,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RadialGradient
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -21,8 +24,10 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.util.DisplayMetrics
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.DecelerateInterpolator
@@ -35,6 +40,8 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.kreb.geminiphonemcp.R
 import kotlinx.coroutines.CompletableDeferred
 import kotlin.math.PI
@@ -83,6 +90,11 @@ class GeminiCursorOverlay(
     private var quickOrbView: View? = null
     private var quickOrbParams: WindowManager.LayoutParams? = null
     private var quickBarView: View? = null
+    private var quickBarParams: WindowManager.LayoutParams? = null
+    private var quickBarLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
+    private var barOffsetAnimator: ValueAnimator? = null
+    private var lastBarTargetY = 0
+    private var keyboardCurrentlyOpen = false
 
     private var idleAutoHideRunnable: Runnable? = null
     private var summaryDismissRunnable: Runnable? = null
@@ -165,32 +177,35 @@ class GeminiCursorOverlay(
             if (!canDrawOverlays()) return@post
             refreshScreenMetrics()
             clearAllTimers()
-            if (cursorView == null) {
-                val view = SparkleCursorView(context)
-                val params = WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    overlayWindowType(),
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                    PixelFormat.TRANSLUCENT
-                ).apply {
-                    gravity = Gravity.TOP or Gravity.START
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        layoutInDisplayCutoutMode =
-                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                    }
-                }
-                try {
-                    wm.addView(view, params)
-                    cursorView = view
-                } catch (_: Exception) {}
-            }
+            ensureCursorAttachedOnMain()
             showKillSwitch()
             armIdleAutoHide()
         }
+    }
+
+    private fun ensureCursorAttachedOnMain() {
+        if (cursorView != null || !canDrawOverlays()) return
+        val view = SparkleCursorView(context)
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        try {
+            wm.addView(view, params)
+            cursorView = view
+        } catch (_: Exception) {}
     }
 
     fun hide() {
@@ -202,7 +217,11 @@ class GeminiCursorOverlay(
     fun setStatus(label: String, mode: CursorAnimMode = CursorAnimMode.IDLE) {
         mainHandler.post {
             clearAllTimers()
-            if (cursorView == null) show()
+            if (cursorView == null) {
+                refreshScreenMetrics()
+                ensureCursorAttachedOnMain()
+                showKillSwitch()
+            }
             cursorView?.setStatusAndMode(label, mode)
             armIdleAutoHide()
         }
@@ -211,7 +230,11 @@ class GeminiCursorOverlay(
     fun enterThinking() {
         mainHandler.post {
             clearAllTimers()
-            if (cursorView == null) show()
+            if (cursorView == null) {
+                refreshScreenMetrics()
+                ensureCursorAttachedOnMain()
+                showKillSwitch()
+            }
             cursorView?.setStatusAndMode("Düşünüyor...", CursorAnimMode.THINKING)
             armIdleAutoHide()
         }
@@ -220,7 +243,11 @@ class GeminiCursorOverlay(
     fun showTaskSummary(summaryText: String) {
         mainHandler.post {
             clearAllTimers()
-            if (cursorView == null) show()
+            if (cursorView == null) {
+                refreshScreenMetrics()
+                ensureCursorAttachedOnMain()
+                showKillSwitch()
+            }
             val clean = summaryText.trim().replace(Regex("\\s+"), " ").take(105)
             cursorView?.setSummary(clean.ifBlank { "Görev tamamlandı." })
 
@@ -246,7 +273,11 @@ class GeminiCursorOverlay(
     fun playScanning(label: String = "Ekran taranıyor", warning: Boolean = false) {
         mainHandler.post {
             clearAllTimers()
-            if (cursorView == null) show()
+            if (cursorView == null) {
+                refreshScreenMetrics()
+                ensureCursorAttachedOnMain()
+                showKillSwitch()
+            }
             cursorView?.playScan(label, warning)
             armIdleAutoHide()
         }
@@ -255,34 +286,129 @@ class GeminiCursorOverlay(
     fun playTapPulse(x: Float, y: Float, label: String = "") {
         mainHandler.post {
             clearAllTimers()
-            if (cursorView == null) show()
-            cursorView?.playTap(x, y, label)
+            if (cursorView == null) {
+                refreshScreenMetrics()
+                ensureCursorAttachedOnMain()
+                showKillSwitch()
+            }
+            cursorView?.playTap(x, y, label, null)
             armIdleAutoHide()
         }
+    }
+
+    suspend fun playTapAndAwaitArrival(x: Float, y: Float, label: String = "") {
+        val arrived = CompletableDeferred<Unit>()
+        mainHandler.post {
+            if (!canDrawOverlays()) {
+                arrived.complete(Unit)
+                return@post
+            }
+            clearAllTimers()
+            refreshScreenMetrics()
+            ensureCursorAttachedOnMain()
+            showKillSwitch()
+            val v = cursorView
+            if (v == null) {
+                arrived.complete(Unit)
+            } else {
+                v.playTap(x, y, label) {
+                    if (!arrived.isCompleted) arrived.complete(Unit)
+                }
+            }
+            armIdleAutoHide()
+        }
+        arrived.await()
     }
 
     fun playLongPress(x: Float, y: Float, durationMs: Long, label: String = "") {
         mainHandler.post {
             clearAllTimers()
-            if (cursorView == null) show()
-            cursorView?.playLongPress(x, y, durationMs, label)
+            if (cursorView == null) {
+                refreshScreenMetrics()
+                ensureCursorAttachedOnMain()
+                showKillSwitch()
+            }
+            cursorView?.playLongPress(x, y, durationMs, label, null)
             armIdleAutoHide()
         }
+    }
+
+    suspend fun playLongPressAndAwaitArrival(x: Float, y: Float, durationMs: Long, label: String = "") {
+        val arrived = CompletableDeferred<Unit>()
+        mainHandler.post {
+            if (!canDrawOverlays()) {
+                arrived.complete(Unit)
+                return@post
+            }
+            clearAllTimers()
+            refreshScreenMetrics()
+            ensureCursorAttachedOnMain()
+            showKillSwitch()
+            val v = cursorView
+            if (v == null) {
+                arrived.complete(Unit)
+            } else {
+                v.playLongPress(x, y, durationMs, label) {
+                    if (!arrived.isCompleted) arrived.complete(Unit)
+                }
+            }
+            armIdleAutoHide()
+        }
+        arrived.await()
     }
 
     fun playSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long, label: String = "") {
         mainHandler.post {
             clearAllTimers()
-            if (cursorView == null) show()
-            cursorView?.playSwipe(x1, y1, x2, y2, durationMs, label)
+            if (cursorView == null) {
+                refreshScreenMetrics()
+                ensureCursorAttachedOnMain()
+                showKillSwitch()
+            }
+            cursorView?.playSwipe(x1, y1, x2, y2, durationMs, label, null)
             armIdleAutoHide()
         }
+    }
+
+    suspend fun playSwipeAndAwaitArrival(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        durationMs: Long,
+        label: String = ""
+    ) {
+        val arrived = CompletableDeferred<Unit>()
+        mainHandler.post {
+            if (!canDrawOverlays()) {
+                arrived.complete(Unit)
+                return@post
+            }
+            clearAllTimers()
+            refreshScreenMetrics()
+            ensureCursorAttachedOnMain()
+            showKillSwitch()
+            val v = cursorView
+            if (v == null) {
+                arrived.complete(Unit)
+            } else {
+                v.playSwipe(x1, y1, x2, y2, durationMs, label) {
+                    if (!arrived.isCompleted) arrived.complete(Unit)
+                }
+            }
+            armIdleAutoHide()
+        }
+        arrived.await()
     }
 
     fun playTyping(x: Float, y: Float, label: String = "Metin yazılıyor") {
         mainHandler.post {
             clearAllTimers()
-            if (cursorView == null) show()
+            if (cursorView == null) {
+                refreshScreenMetrics()
+                ensureCursorAttachedOnMain()
+                showKillSwitch()
+            }
             cursorView?.playTyping(x, y, label)
             armIdleAutoHide()
         }
@@ -381,9 +507,46 @@ class GeminiCursorOverlay(
             refreshScreenMetrics()
             if (quickBarView != null) return@post
 
-            val outer = LinearLayout(context).apply {
+            lastBarTargetY = 0
+            keyboardCurrentlyOpen = false
+
+            lateinit var input: EditText
+            val outer = object : LinearLayout(context) {
+                override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
+                    if (event?.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                        if (keyboardCurrentlyOpen) {
+                            hideSoftKeyboard(this)
+                            input.clearFocus()
+                            animateQuickBarY(0)
+                            keyboardCurrentlyOpen = false
+                            return true
+                        } else {
+                            closeQuickBar()
+                            return true
+                        }
+                    }
+                    return super.dispatchKeyEvent(event)
+                }
+
+                override fun onTouchEvent(event: MotionEvent?): Boolean {
+                    if (event?.action == MotionEvent.ACTION_OUTSIDE) {
+                        if (keyboardCurrentlyOpen) {
+                            hideSoftKeyboard(this)
+                            input.clearFocus()
+                            animateQuickBarY(0)
+                            keyboardCurrentlyOpen = false
+                        } else {
+                            closeQuickBar()
+                        }
+                        return true
+                    }
+                    return super.onTouchEvent(event)
+                }
+            }.apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), dp(8), dp(12), dp(14))
+                setPadding(dp(12), dp(8), dp(12), dp(12))
+                isFocusable = true
+                isFocusableInTouchMode = true
             }
 
             val chipsRow = LinearLayout(context).apply {
@@ -467,7 +630,7 @@ class GeminiCursorOverlay(
             }
             dock.addView(plusBtn)
 
-            val input = EditText(context).apply {
+            input = EditText(context).apply {
                 hint = "Gemini'a sorun"
                 setHintTextColor(Color.parseColor("#9CA3AF"))
                 setTextColor(Color.parseColor("#F4F4F5"))
@@ -575,38 +738,142 @@ class GeminiCursorOverlay(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 overlayWindowType(),
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                y = 0
+                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                    WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
+            }
+
+            fun syncBarWithKeyboard(insetsOverride: WindowInsetsCompat? = null) {
+                val view = quickBarView ?: return
+                val p = quickBarParams ?: return
+                refreshScreenMetrics()
+
+                val rootInsets = insetsOverride ?: ViewCompat.getRootWindowInsets(view)
+                val imeFromInsets = rootInsets?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
+                val imeVisibleFlag = rootInsets?.isVisible(WindowInsetsCompat.Type.ime()) ?: false
+
+                val visibleFrame = Rect()
+                view.getWindowVisibleDisplayFrame(visibleFrame)
+                val frameDiff = if (visibleFrame.bottom > 0 && visibleFrame.bottom < screenHeight) {
+                    screenHeight - visibleFrame.bottom
+                } else 0
+                val imeFromFrame = if (frameDiff > dp(140)) frameDiff else 0
+
+                val detectedIme = max(imeFromInsets, imeFromFrame)
+                val isKbOpen = imeVisibleFlag || detectedIme > dp(140)
+                keyboardCurrentlyOpen = isKbOpen
+
+                if (!isKbOpen) {
+                    if (lastBarTargetY != 0 || p.y != 0) {
+                        animateQuickBarY(0)
+                    }
+                    return
+                }
+
+                val loc = IntArray(2)
+                view.getLocationOnScreen(loc)
+                val currentBottom = loc[1] + view.height
+                val desiredBottom = screenHeight - detectedIme
+                val overlap = currentBottom - desiredBottom
+
+                if (abs(overlap) > dp(8)) {
+                    val targetY = (p.y + overlap).coerceIn(0, (screenHeight * 0.62f).toInt())
+                    animateQuickBarY(targetY)
+                }
+            }
+
+            ViewCompat.setOnApplyWindowInsetsListener(outer) { _, insets ->
+                syncBarWithKeyboard(insets)
+                insets
+            }
+
+            val layoutListener = ViewTreeObserver.OnGlobalLayoutListener {
+                syncBarWithKeyboard(null)
+            }
+            outer.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
+            quickBarLayoutListener = layoutListener
+
+            fun focusInputAndShowKeyboard() {
+                input.requestFocus()
+                try {
+                    val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+                } catch (_: Exception) {}
+                mainHandler.postDelayed({ syncBarWithKeyboard(null) }, 160L)
+                mainHandler.postDelayed({ syncBarWithKeyboard(null) }, 380L)
+            }
+
+            input.setOnClickListener { focusInputAndShowKeyboard() }
+            input.setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) {
+                    focusInputAndShowKeyboard()
+                } else {
+                    mainHandler.postDelayed({ syncBarWithKeyboard(null) }, 180L)
+                }
             }
 
             try {
                 quickOrbView?.visibility = View.INVISIBLE
                 wm.addView(outer, params)
                 quickBarView = outer
-                input.requestFocus()
-                mainHandler.postDelayed({
-                    try {
-                        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                        imm.showSoftInput(input, InputMethodManager.SHOW_FORCED)
-                    } catch (_: Exception) {}
-                }, 120L)
+                quickBarParams = params
+                outer.requestFocus()
             } catch (_: Exception) {}
         }
     }
 
+    private fun animateQuickBarY(targetY: Int) {
+        val view = quickBarView ?: return
+        val params = quickBarParams ?: return
+        if (lastBarTargetY == targetY && params.y == targetY) return
+        lastBarTargetY = targetY
+        barOffsetAnimator?.cancel()
+        val startY = params.y
+        if (abs(targetY - startY) <= dp(4)) {
+            params.y = targetY
+            try { wm.updateViewLayout(view, params) } catch (_: Exception) {}
+            return
+        }
+        barOffsetAnimator = ValueAnimator.ofInt(startY, targetY).apply {
+            duration = 180L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                val curView = quickBarView ?: return@addUpdateListener
+                val curParams = quickBarParams ?: return@addUpdateListener
+                curParams.y = anim.animatedValue as Int
+                try { wm.updateViewLayout(curView, curParams) } catch (_: Exception) {}
+            }
+            start()
+        }
+    }
+
+    private fun hideSoftKeyboard(view: View) {
+        try {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.hideSoftInputFromWindow(view.windowToken, 0)
+        } catch (_: Exception) {}
+    }
+
     fun closeQuickBar() {
         mainHandler.post {
-            try {
-                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                quickBarView?.let { imm.hideSoftInputFromWindow(it.windowToken, 0) }
-            } catch (_: Exception) {}
-            quickBarView?.let {
-                try { wm.removeView(it) } catch (_: Exception) {}
+            barOffsetAnimator?.cancel()
+            barOffsetAnimator = null
+            quickBarView?.let { v ->
+                hideSoftKeyboard(v)
+                quickBarLayoutListener?.let { listener ->
+                    try { v.viewTreeObserver.removeOnGlobalLayoutListener(listener) } catch (_: Exception) {}
+                }
+                try { wm.removeView(v) } catch (_: Exception) {}
             }
+            quickBarLayoutListener = null
             quickBarView = null
+            quickBarParams = null
+            lastBarTargetY = 0
+            keyboardCurrentlyOpen = false
             quickOrbView?.visibility = View.VISIBLE
         }
     }
@@ -628,7 +895,8 @@ class GeminiCursorOverlay(
                 return@post
             }
             refreshScreenMetrics()
-            if (cursorView == null) show()
+            ensureCursorAttachedOnMain()
+            showKillSwitch()
             cursorView?.animateMoveTo(targetX, targetY, "Onay bekleniyor", CursorAnimMode.WARNING, null)
             dismissApproval(ApprovalDecision.DENY)
             currentDeferred = deferred
@@ -769,8 +1037,8 @@ class GeminiCursorOverlay(
                 addUpdateListener { anim ->
                     progressBar.progress = anim.animatedValue as Int
                 }
-                addListener(object : android.animation.AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
                         if (currentDeferred === deferred) {
                             dismissApproval(ApprovalDecision.DENY)
                         }
@@ -986,6 +1254,7 @@ class GeminiCursorOverlay(
 
         private var tapEffectProgress = 1f
         private var longPressProgress = 0f
+        private var longPressActive = false
         private var swipeAngleRad = 0f
         private var swipeActive = false
         private var swipeProgress = 0f
@@ -997,6 +1266,7 @@ class GeminiCursorOverlay(
 
         private var moveAnimator: ValueAnimator? = null
         private var actionAnimator: ValueAnimator? = null
+        private var pendingMoveCallback: (() -> Unit)? = null
 
         private val loopAnimator = ValueAnimator.ofFloat(0f, (PI * 2.0).toFloat()).apply {
             duration = 2200L
@@ -1018,6 +1288,19 @@ class GeminiCursorOverlay(
             strokeWidth = 2.4f * density
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
+        }
+        private val holdTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3.2f * density
+            color = Color.argb(65, 255, 255, 255)
+        }
+        private val holdFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val holdArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3.8f * density
+            strokeCap = Paint.Cap.ROUND
         }
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -1053,6 +1336,13 @@ class GeminiCursorOverlay(
         }
         private val pillRect = RectF()
         private val scrollTrackRect = RectF()
+        private val holdArcRect = RectF()
+
+        private fun flushPendingMoveCallback() {
+            val cb = pendingMoveCallback
+            pendingMoveCallback = null
+            cb?.invoke()
+        }
 
         fun setStatusAndMode(label: String, mode: CursorAnimMode) {
             statusText = label
@@ -1062,7 +1352,11 @@ class GeminiCursorOverlay(
             if (mode != CursorAnimMode.SCROLL_DOWN && mode != CursorAnimMode.SCROLL_UP && mode != CursorAnimMode.SWIPE_HORIZ) {
                 swipeActive = false
             }
-            if (mode != CursorAnimMode.LONG_PRESS) longPressProgress = 0f
+            if (mode != CursorAnimMode.LONG_PRESS) {
+                longPressActive = false
+                longPressProgress = 0f
+                starScale = 1f
+            }
             invalidate()
         }
 
@@ -1070,7 +1364,9 @@ class GeminiCursorOverlay(
             statusText = "Özet"
             animMode = CursorAnimMode.SUMMARY
             swipeActive = false
+            longPressActive = false
             longPressProgress = 0f
+            starScale = 1f
             val words = summary.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
             val maxCharsPerLine = 34
             val l1 = StringBuilder()
@@ -1105,7 +1401,9 @@ class GeminiCursorOverlay(
             summaryLine2 = ""
             animMode = if (warning) CursorAnimMode.WARNING else CursorAnimMode.SCANNING
             swipeActive = false
+            longPressActive = false
             longPressProgress = 0f
+            starScale = 1f
             invalidate()
         }
 
@@ -1116,6 +1414,9 @@ class GeminiCursorOverlay(
             mode: CursorAnimMode,
             onEnd: (() -> Unit)?
         ) {
+            moveAnimator?.cancel()
+            flushPendingMoveCallback()
+
             if (label.isNotBlank()) statusText = label
             summaryLine1 = ""
             summaryLine2 = ""
@@ -1123,16 +1424,28 @@ class GeminiCursorOverlay(
             if (mode != CursorAnimMode.SCROLL_DOWN && mode != CursorAnimMode.SCROLL_UP && mode != CursorAnimMode.SWIPE_HORIZ) {
                 swipeActive = false
             }
+            longPressActive = false
             longPressProgress = 0f
+            starScale = 1f
+
             val startX = curX
             val startY = curY
             val dist = hypot(targetX - startX, targetY - startY)
+            if (dist < 4f) {
+                curX = targetX
+                curY = targetY
+                trail.clear()
+                invalidate()
+                onEnd?.invoke()
+                return
+            }
+
             val ctrlX = (startX + targetX) / 2f + (targetY - startY) * 0.10f
             val ctrlY = (startY + targetY) / 2f - (targetX - startX) * 0.10f
+            pendingMoveCallback = onEnd
 
-            moveAnimator?.cancel()
             moveAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = (420L + (dist * 0.55f).toLong()).coerceIn(420L, 1050L)
+                duration = (400L + (dist * 0.50f).toLong()).coerceIn(400L, 960L)
                 interpolator = AccelerateDecelerateInterpolator()
                 addUpdateListener { anim ->
                     val t = anim.animatedValue as Float
@@ -1143,23 +1456,24 @@ class GeminiCursorOverlay(
                     trail.addLast(curX to curY)
                     invalidate()
                 }
-                addListener(object : android.animation.AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
                         trail.clear()
                         invalidate()
-                        onEnd?.invoke()
+                        flushPendingMoveCallback()
                     }
                 })
                 start()
             }
         }
 
-        fun playTap(x: Float, y: Float, label: String) {
+        fun playTap(x: Float, y: Float, label: String, onArrived: (() -> Unit)?) {
             animateMoveTo(x, y, label.ifBlank { "Dokunuluyor" }, CursorAnimMode.TAP) {
+                onArrived?.invoke()
                 actionAnimator?.cancel()
                 tapEffectProgress = 0f
                 actionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                    duration = 680L
+                    duration = 640L
                     interpolator = DecelerateInterpolator(1.3f)
                     addUpdateListener { anim ->
                         val f = anim.animatedValue as Float
@@ -1176,27 +1490,40 @@ class GeminiCursorOverlay(
             }
         }
 
-        fun playLongPress(x: Float, y: Float, durationMs: Long, label: String) {
+        fun playLongPress(x: Float, y: Float, durationMs: Long, label: String, onArrived: (() -> Unit)?) {
             animateMoveTo(x, y, label.ifBlank { "Basılı tutuluyor" }, CursorAnimMode.LONG_PRESS) {
+                onArrived?.invoke()
                 actionAnimator?.cancel()
+                longPressActive = true
                 longPressProgress = 0f
+                val holdMs = durationMs.coerceIn(450L, 3000L)
                 actionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                    duration = durationMs.coerceIn(450L, 3000L)
-                    interpolator = LinearInterpolator()
+                    duration = holdMs
+                    interpolator = DecelerateInterpolator(1.05f)
                     addUpdateListener { anim ->
-                        longPressProgress = anim.animatedValue as Float
-                        starScale = 0.88f + 0.05f * sin(longPressProgress * PI.toFloat() * 3f)
+                        val p = anim.animatedValue as Float
+                        longPressProgress = p
+                        val pressPhase = (p / 0.22f).coerceIn(0f, 1f)
+                        starScale = 1f - 0.24f * pressPhase
                         invalidate()
                     }
-                    addListener(object : android.animation.AnimatorListenerAdapter() {
-                        override fun onAnimationEnd(animation: android.animation.Animator) {
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (!longPressActive) return
+                            longPressActive = false
                             longPressProgress = 0f
-                            starScale = 1f
                             tapEffectProgress = 0f
                             actionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                                 duration = 420L
+                                interpolator = DecelerateInterpolator(1.4f)
                                 addUpdateListener { a ->
-                                    tapEffectProgress = a.animatedValue as Float
+                                    val f = a.animatedValue as Float
+                                    tapEffectProgress = f
+                                    starScale = if (f < 0.35f) {
+                                        0.76f + 0.38f * (f / 0.35f)
+                                    } else {
+                                        1.14f - 0.14f * ((f - 0.35f) / 0.65f)
+                                    }
                                     invalidate()
                                 }
                                 start()
@@ -1208,7 +1535,15 @@ class GeminiCursorOverlay(
             }
         }
 
-        fun playSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long, label: String) {
+        fun playSwipe(
+            x1: Float,
+            y1: Float,
+            x2: Float,
+            y2: Float,
+            durationMs: Long,
+            label: String,
+            onArrived: (() -> Unit)?
+        ) {
             swipeAngleRad = atan2(y2 - y1, x2 - x1)
             val dx = x2 - x1
             val dy = y2 - y1
@@ -1225,6 +1560,7 @@ class GeminiCursorOverlay(
                 }
             }
             animateMoveTo(x1, y1, resolvedLabel, dirMode) {
+                onArrived?.invoke()
                 swipeActive = true
                 swipeProgress = 0f
                 trail.clear()
@@ -1242,8 +1578,8 @@ class GeminiCursorOverlay(
                         trail.addLast(curX to curY)
                         invalidate()
                     }
-                    addListener(object : android.animation.AnimatorListenerAdapter() {
-                        override fun onAnimationEnd(animation: android.animation.Animator) {
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
                             swipeActive = false
                             trail.clear()
                             invalidate()
@@ -1263,6 +1599,7 @@ class GeminiCursorOverlay(
             loopAnimator.cancel()
             moveAnimator?.cancel()
             actionAnimator?.cancel()
+            flushPendingMoveCallback()
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -1294,6 +1631,28 @@ class GeminiCursorOverlay(
                 }
             }
 
+            if (longPressActive && longPressProgress > 0f) {
+                val gaugeR = 25f * density
+                val innerFillR = gaugeR * (0.35f + 0.65f * longPressProgress)
+                holdFillPaint.color = Color.argb((25 + 65 * longPressProgress).toInt(), 56, 189, 248)
+                canvas.drawCircle(curX, curY, innerFillR, holdFillPaint)
+
+                holdArcRect.set(curX - gaugeR, curY - gaugeR, curX + gaugeR, curY + gaugeR)
+                canvas.drawArc(holdArcRect, 0f, 360f, false, holdTrackPaint)
+
+                holdArcPaint.shader = LinearGradient(
+                    curX - gaugeR, curY - gaugeR, curX + gaugeR, curY + gaugeR,
+                    intArrayOf(
+                        Color.parseColor("#60A5FA"),
+                        Color.parseColor("#38BDF8"),
+                        Color.parseColor("#A855F7")
+                    ),
+                    floatArrayOf(0f, 0.55f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawArc(holdArcRect, -90f, 360f * longPressProgress, false, holdArcPaint)
+            }
+
             if (tapEffectProgress < 1f) {
                 val f = tapEffectProgress
                 val r1 = (12f + f * 32f) * density
@@ -1316,8 +1675,8 @@ class GeminiCursorOverlay(
                 }
             }
 
-            val breath = 1f + 0.05f * sin(clockPhase)
-            val haloRadius = 23f * density * breath
+            val breath = if (longPressActive) 1f else 1f + 0.05f * sin(clockPhase)
+            val haloRadius = (if (longPressActive) 28f + 5f * longPressProgress else 23f) * density * breath
             glowPaint.shader = RadialGradient(
                 curX, curY, haloRadius,
                 intArrayOf(
@@ -1395,14 +1754,6 @@ class GeminiCursorOverlay(
                 )
                 canvas.drawPath(starPath, starPaint)
                 canvas.drawPath(starPath, borderPaint)
-
-                if (animMode == CursorAnimMode.LONG_PRESS && longPressProgress > 0f) {
-                    val fillR = r * longPressProgress
-                    if (fillR > 2f) {
-                        trailPaint.color = Color.argb(95, 56, 189, 248)
-                        canvas.drawCircle(curX, curY, fillR, trailPaint)
-                    }
-                }
             }
 
             if (width > 0 && height > 0) {
@@ -1441,13 +1792,14 @@ class GeminiCursorOverlay(
                     val minY = 36f * density
                     val maxY = max(minY, height - pillH - 24f * density)
                     val px = (curX - pillW / 2f).coerceIn(minX, maxX)
-                    val py = (curY + 24f * density).coerceIn(minY, maxY)
+                    val py = (curY + (if (longPressActive) 32f else 24f) * density).coerceIn(minY, maxY)
                     pillRect.set(px, py, px + pillW, py + pillH)
 
                     val borderCol = when (animMode) {
                         CursorAnimMode.WARNING -> Color.parseColor("#CCF59E0B")
                         CursorAnimMode.THINKING -> Color.parseColor("#998AB4F8")
                         CursorAnimMode.SCANNING,
+                        CursorAnimMode.LONG_PRESS,
                         CursorAnimMode.SCROLL_DOWN,
                         CursorAnimMode.SCROLL_UP,
                         CursorAnimMode.SWIPE_HORIZ -> Color.parseColor("#9938BDF8")
@@ -1461,6 +1813,7 @@ class GeminiCursorOverlay(
                         CursorAnimMode.WARNING -> Color.parseColor("#F59E0B")
                         CursorAnimMode.THINKING -> Color.parseColor("#A855F7")
                         CursorAnimMode.SCANNING,
+                        CursorAnimMode.LONG_PRESS,
                         CursorAnimMode.SCROLL_DOWN,
                         CursorAnimMode.SCROLL_UP,
                         CursorAnimMode.SWIPE_HORIZ -> Color.parseColor("#38BDF8")

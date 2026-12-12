@@ -130,7 +130,7 @@ class MainActivity : AppCompatActivity() {
                 letterSpacing = -0.02f
             })
             addView(TextView(context).apply {
-                text = "${config.deviceName} · v1.2"
+                text = "${config.deviceName} · v1.2.1"
                 setTextColor(Color.parseColor("#71717A"))
                 textSize = 12f
             })
@@ -339,7 +339,7 @@ class MainActivity : AppCompatActivity() {
         expGroup.addView(makeDivider())
         expGroup.addView(makeActionRow(
             "İmleç Animasyonlarını Test Et",
-            "Tarama, düşünme, kaydırma, uzun basma ve onay demosu",
+            "Tarama, düşünme, kaydırma, basılı tutma ve özet demosu",
             null
         ) {
             val svc = GeminiAccessibilityService.instance

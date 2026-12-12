@@ -271,8 +271,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                         tappedPromptTrigger = true
                         val cx = (promptLabelRect.left + promptLabelRect.right) / 2f
                         val cy = (promptLabelRect.top + promptLabelRect.bottom) / 2f
-                        overlay.playTapPulse(cx, cy, "Giriş alanı açılıyor")
-                        delay(340)
+                        overlay.playTapAndAwaitArrival(cx, cy, "Giriş alanı açılıyor")
                         performTapGesture(cx, cy, 65L)
                     }
                 }
@@ -309,7 +308,7 @@ class GeminiAccessibilityService : AccessibilityService() {
             return
         }
 
-        delay(450)
+        delay(420)
         val rootAfter = rootInActiveWindow
         val sendRect = rootAfter?.let {
             findClickableRectByKeywords(it, listOf("gönder", "gonder", "send", "ilet", "submit"))
@@ -319,8 +318,7 @@ class GeminiAccessibilityService : AccessibilityService() {
         if (sendRect != null) {
             val sx = (sendRect.left + sendRect.right) / 2f
             val sy = (sendRect.top + sendRect.bottom) / 2f
-            overlay.playTapPulse(sx, sy, "Gönderiliyor")
-            delay(380)
+            overlay.playTapAndAwaitArrival(sx, sy, "Gönderiliyor")
             performTapGesture(sx, sy, 65L)
         } else {
             val rootIme = rootInActiveWindow
@@ -380,24 +378,24 @@ class GeminiAccessibilityService : AccessibilityService() {
             overlay.show()
 
             overlay.playScanning("Ekran taranıyor")
-            delay(1400)
+            delay(1300)
 
             overlay.enterThinking()
-            delay(1400)
+            delay(1200)
 
-            overlay.playTapPulse(w * 0.30f, h * 0.36f, "Dokunuluyor")
-            delay(1300)
+            overlay.playTapAndAwaitArrival(w * 0.30f, h * 0.36f, "Dokunuluyor")
+            delay(800)
 
-            overlay.playSwipe(w * 0.50f, h * 0.72f, w * 0.50f, h * 0.30f, 850L, "Aşağı kaydırılıyor")
+            overlay.playSwipeAndAwaitArrival(w * 0.50f, h * 0.72f, w * 0.50f, h * 0.30f, 820L, "Aşağı kaydırılıyor")
+            delay(1000)
+
+            overlay.playLongPressAndAwaitArrival(w * 0.68f, h * 0.44f, 1100L, "Basılı tutuluyor")
             delay(1650)
 
-            overlay.playLongPress(w * 0.68f, h * 0.44f, 950L, "Basılı tutuluyor")
-            delay(1500)
-
             overlay.playTyping(w * 0.46f, h * 0.58f, "Metin yazılıyor")
-            delay(1300)
+            delay(1100)
 
-            overlay.showTaskSummary("Demo tamamlandı: Tarama, dokunma, kaydırma ve yazma test edildi.")
+            overlay.showTaskSummary("Demo tamamlandı: Tarama, dokunma, kaydırma ve basılı tutma test edildi.")
         }
     }
 
@@ -515,10 +513,9 @@ class GeminiAccessibilityService : AccessibilityService() {
                 )
                 if (!approval.allowed) return errorJson(approval.reason)
 
-                overlay.playTapPulse(x, y, label)
-                delay(520)
+                overlay.playTapAndAwaitArrival(x, y, label)
                 val ok = performTapGesture(x, y, 70L)
-                delay(240)
+                delay(220)
                 overlay.enterThinking()
                 JSONObject().apply {
                     put("ok", ok)
@@ -531,7 +528,7 @@ class GeminiAccessibilityService : AccessibilityService() {
             "long_press" -> {
                 val x = args.optDouble("x", -1.0).toFloat()
                 val y = args.optDouble("y", -1.0).toFloat()
-                val durationMs = args.optLong("duration_ms", 800L).coerceIn(350L, 3000L)
+                val durationMs = args.optLong("duration_ms", 850L).coerceIn(450L, 3000L)
                 val label = args.optString("label", "Basılı tutuluyor")
                 if (x < 0f || y < 0f) return errorJson("Geçersiz koordinat.")
 
@@ -546,9 +543,9 @@ class GeminiAccessibilityService : AccessibilityService() {
                 )
                 if (!approval.allowed) return errorJson(approval.reason)
 
-                overlay.playLongPress(x, y, durationMs, label)
-                delay(480)
+                overlay.playLongPressAndAwaitArrival(x, y, durationMs, label)
                 val ok = performTapGesture(x, y, durationMs)
+                delay(260)
                 overlay.enterThinking()
                 JSONObject().apply { put("ok", ok); put("action", "long_press") }
             }
@@ -580,8 +577,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                 )
                 if (!approval.allowed) return errorJson(approval.reason)
 
-                overlay.playSwipe(x1, y1, x2, y2, durationMs, label)
-                delay(480)
+                overlay.playSwipeAndAwaitArrival(x1, y1, x2, y2, durationMs, label)
                 val ok = performSwipeGesture(x1, y1, x2, y2, durationMs)
                 delay(240)
                 overlay.enterThinking()
@@ -611,10 +607,9 @@ class GeminiAccessibilityService : AccessibilityService() {
                 if (!approval.allowed) return errorJson(approval.reason)
 
                 if (hasCoords) {
-                    overlay.playTapPulse(tx, ty, "Alana odaklanılıyor")
-                    delay(420)
+                    overlay.playTapAndAwaitArrival(tx, ty, "Alana odaklanılıyor")
                     performTapGesture(tx, ty, 65L)
-                    delay(380)
+                    delay(340)
                 }
                 overlay.playTyping(tx, ty, "Metin yazılıyor")
                 delay(240)
@@ -688,8 +683,7 @@ class GeminiAccessibilityService : AccessibilityService() {
 
                     if (iconCenter == null) {
                         for (page in 0..1) {
-                            overlay.playSwipe(w * 0.16f, h * 0.5f, w * 0.84f, h * 0.5f, 650L, "Sol sayfa taranıyor")
-                            delay(420)
+                            overlay.playSwipeAndAwaitArrival(w * 0.16f, h * 0.5f, w * 0.84f, h * 0.5f, 650L, "Sol sayfa taranıyor")
                             performSwipeGesture(w * 0.16f, h * 0.5f, w * 0.84f, h * 0.5f, 650L)
                             delay(500)
                             iconCenter = findAppIconOnHomeScreen(match.second, query)
@@ -698,8 +692,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                     }
 
                     if (iconCenter != null) {
-                        overlay.playTapPulse(iconCenter.first, iconCenter.second, "${match.second} açılıyor")
-                        delay(520)
+                        overlay.playTapAndAwaitArrival(iconCenter.first, iconCenter.second, "${match.second} açılıyor")
                         openedVisually = performTapGesture(iconCenter.first, iconCenter.second, 70L)
                         delay(750)
                     }

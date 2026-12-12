@@ -14,9 +14,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.accessibility.AccessibilityManager
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -51,6 +53,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var overlayStatusBadge: TextView
     private lateinit var batteryStatusBadge: TextView
     private lateinit var toggleConnectBtn: TextView
+    private lateinit var apiKeyStatusText: TextView
 
     private val modeCards = mutableMapOf<PermissionMode, LinearLayout>()
 
@@ -77,6 +80,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissionsUi()
+        refreshApiKeyBadge()
         updateConnectionBadge(GeminiAccessibilityService.connectionState)
     }
 
@@ -128,7 +132,7 @@ class MainActivity : AppCompatActivity() {
                 typeface = Typeface.DEFAULT_BOLD
             })
             addView(TextView(context).apply {
-                text = "İzole Uzaktan Kontrol · ${config.deviceName}"
+                text = "v1.1 · ${config.deviceName}"
                 setTextColor(Color.parseColor("#94A3B8"))
                 textSize = 12.5f
             })
@@ -232,6 +236,62 @@ class MainActivity : AppCompatActivity() {
         pairCard.addView(controlRow)
         root.addView(pairCard)
 
+        val bubbleCard = makeCard()
+        bubbleCard.addView(makeSectionHeader(R.drawable.ic_chat, "Yüzen Sohbet Balonu (Gemini'yi Açmadan)", "#818CF8"))
+
+        bubbleCard.addView(
+            makeSwitchRow(
+                "Yüzen Sohbet Balonunu Göster",
+                "Herhangi bir uygulamanın üstünde duran Gemini balonu ile çıkmadan komut gönder.",
+                config.chatBubbleEnabled
+            ) { checked ->
+                config.chatBubbleEnabled = checked
+                GeminiAccessibilityService.instance?.refreshChatBubbleState()
+                toast(if (checked) "Yüzen sohbet balonu açıldı" else "Yüzen sohbet balonu gizlendi")
+            }
+        )
+
+        bubbleCard.addView(
+            makeSwitchRow(
+                "Uygulamaları Ekrandan Tıklayarak Aç",
+                "Uygulama açarken ana ekranda simgeyi bulursa imleci üstüne götürüp dokunur.",
+                config.visualAppTapEnabled
+            ) { checked ->
+                config.visualAppTapEnabled = checked
+                toast(if (checked) "Görsel simge tıklama açık" else "Doğrudan hızlı açılış aktif")
+            }
+        )
+
+        apiKeyStatusText = TextView(this).apply {
+            textSize = 12f
+            setPadding(0, dp(4), 0, dp(10))
+        }
+        bubbleCard.addView(apiKeyStatusText)
+
+        val bubbleBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        bubbleBtnRow.addView(makeIconButton("API Key Ayarla", R.drawable.ic_lock, R.drawable.bg_btn_outline, false) {
+            showApiKeyDialog()
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        })
+        bubbleBtnRow.addView(makeIconButton("Balonu Aç", R.drawable.ic_chat, R.drawable.bg_btn_primary, true) {
+            val svc = GeminiAccessibilityService.instance
+            if (svc == null) {
+                toast("Önce Erişilebilirlik iznini açın.")
+                openAccessibilitySettings()
+            } else if (!Settings.canDrawOverlays(this)) {
+                toast("Üstte gösterme iznini açın.")
+                openOverlaySettings()
+            } else {
+                config.chatBubbleEnabled = true
+                svc.openFloatingChat()
+            }
+        })
+        bubbleCard.addView(bubbleBtnRow)
+        root.addView(bubbleCard)
+
         val modeCard = makeCard()
         modeCard.addView(makeSectionHeader(R.drawable.ic_shield_lock, "İzin Modu", "#A855F7"))
         modeCard.addView(makeModeRow(PermissionMode.FULL_AUTO, R.drawable.ic_bolt))
@@ -243,39 +303,16 @@ class MainActivity : AppCompatActivity() {
         val shieldCard = makeCard()
         shieldCard.addView(makeSectionHeader(R.drawable.ic_eye_off, "Gizlilik Kalkanı & Banka Koruması", "#38BDF8"))
 
-        val switchRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, dp(10))
-        }
-        val switchLabels = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(10)
-            }
-            addView(TextView(context).apply {
-                text = "Şifreler ve Önemli Bilgileri Göremesin"
-                setTextColor(Color.parseColor("#F1F5F9"))
-                textSize = 14f
-                typeface = Typeface.DEFAULT_BOLD
-            })
-            addView(TextView(context).apply {
-                text = "Şifre alanları, kart no, IBAN, TCKN, CVV ve SMS OTP kodları telefonunuzdan çıkmadan maskelenir."
-                setTextColor(Color.parseColor("#94A3B8"))
-                textSize = 12f
-                setPadding(0, dp(2), 0, 0)
-            })
-        }
-        val shieldSwitch = SwitchCompat(this).apply {
-            isChecked = config.privacyShieldEnabled
-            setOnCheckedChangeListener { _, checked ->
+        shieldCard.addView(
+            makeSwitchRow(
+                "Şifreler ve Önemli Bilgileri Göremesin",
+                "Şifre alanları, kart no, IBAN, TCKN, CVV ve SMS OTP kodları telefonunuzdan çıkmadan maskelenir.",
+                config.privacyShieldEnabled
+            ) { checked ->
                 config.privacyShieldEnabled = checked
                 toast(if (checked) "Gizlilik kalkanı aktif" else "Gizlilik kalkanı kapatıldı")
             }
-        }
-        switchRow.addView(switchLabels)
-        switchRow.addView(shieldSwitch)
-        shieldCard.addView(switchRow)
+        )
 
         val shieldButtons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -315,7 +352,7 @@ class MainActivity : AppCompatActivity() {
 
         permCard.addView(makeChecklistRow(
             "Diğer Uygulamaların Üstünde Göster",
-            "Gemini imleci ve onay kartı için zorunlu",
+            "Gemini imleci, balon ve onay kartı için zorunlu",
             overlayStatusBadge
         ) { openOverlaySettings() })
 
@@ -334,6 +371,89 @@ class MainActivity : AppCompatActivity() {
         root.addView(permCard)
 
         return scroll
+    }
+
+    private fun makeSwitchRow(
+        title: String,
+        subtitle: String,
+        initial: Boolean,
+        onToggle: (Boolean) -> Unit
+    ): LinearLayout {
+        val switchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(8))
+        }
+        val switchLabels = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(10)
+            }
+            addView(TextView(context).apply {
+                text = title
+                setTextColor(Color.parseColor("#F1F5F9"))
+                textSize = 13.5f
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            addView(TextView(context).apply {
+                text = subtitle
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 11.5f
+                setPadding(0, dp(2), 0, 0)
+            })
+        }
+        val sw = SwitchCompat(this).apply {
+            isChecked = initial
+            setOnCheckedChangeListener { _, checked -> onToggle(checked) }
+        }
+        switchRow.addView(switchLabels)
+        switchRow.addView(sw)
+        return switchRow
+    }
+
+    private fun showApiKeyDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(6))
+        }
+        val info = TextView(this).apply {
+            text = "Balon içinden Gemini uygulamasını açmadan doğrudan komut çalıştırmak için ücretsiz Google AI Studio API anahtarını (AIza...) gir:"
+            textSize = 12.5f
+            setPadding(0, 0, 0, dp(10))
+        }
+        val input = EditText(this).apply {
+            hint = "AIzaSy..."
+            setText(config.geminiApiKey)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        }
+        container.addView(info)
+        container.addView(input)
+
+        AlertDialog.Builder(this)
+            .setTitle("Gemini API Anahtarı (AI Studio)")
+            .setView(container)
+            .setPositiveButton("Kaydet") { _, _ ->
+                config.geminiApiKey = input.text?.toString().orEmpty()
+                refreshApiKeyBadge()
+                toast(if (config.geminiApiKey.isNotBlank()) "API anahtarı kaydedildi" else "API anahtarı temizlendi")
+            }
+            .setNeutralButton("AI Studio'yu Aç") { _, _ ->
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
+            }
+            .setNegativeButton("İptal", null)
+            .show()
+    }
+
+    private fun refreshApiKeyBadge() {
+        val key = config.geminiApiKey
+        if (key.isNotBlank()) {
+            val masked = if (key.length > 8) "${key.take(6)}••••${key.takeLast(4)}" else "••••"
+            apiKeyStatusText.text = "Balon İçi Direkt Gemini: Aktif ($masked · ${config.geminiModel})"
+            apiKeyStatusText.setTextColor(Color.parseColor("#4ADE80"))
+        } else {
+            apiKeyStatusText.text = "Balon İçi Direkt Gemini: API anahtarı girilmedi (ücretsiz AI Studio anahtarı ekleyebilirsin)."
+            apiKeyStatusText.setTextColor(Color.parseColor("#FBBF24"))
+        }
     }
 
     private fun makeCard(): LinearLayout = LinearLayout(this).apply {

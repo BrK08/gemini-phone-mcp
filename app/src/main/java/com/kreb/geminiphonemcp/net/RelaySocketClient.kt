@@ -31,17 +31,22 @@ class RelaySocketClient(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
     private val handler = Handler(Looper.getMainLooper())
+    @Volatile
     private var webSocket: WebSocket? = null
+    @Volatile
     private var shouldRun = false
-    private var reconnectDelayMs = 2000L
+    @Volatile
+    private var currentState = "disconnected"
+    private var reconnectDelayMs = 1500L
 
     private val pingRunnable = object : Runnable {
         override fun run() {
             val ws = webSocket
-            if (shouldRun && ws != null) {
+            if (shouldRun && ws != null && currentState == "connected") {
                 ws.send("ping")
                 handler.postDelayed(this, 25000L)
             }
@@ -52,21 +57,36 @@ class RelaySocketClient(
         if (shouldRun) openSocket()
     }
 
+    private fun updateState(newState: String) {
+        currentState = newState
+        onStateChanged(newState)
+    }
+
     fun start() {
+        if (shouldRun && webSocket != null && (currentState == "connected" || currentState == "connecting")) {
+            onStateChanged(currentState)
+            return
+        }
         shouldRun = true
-        reconnectDelayMs = 2000L
+        reconnectDelayMs = 1500L
         openSocket()
+    }
+
+    fun restart() {
+        stop()
+        start()
     }
 
     fun stop() {
         shouldRun = false
         handler.removeCallbacks(pingRunnable)
         handler.removeCallbacks(reconnectRunnable)
-        try {
-            webSocket?.close(1000, "user_stopped")
-        } catch (_: Exception) {}
+        val old = webSocket
         webSocket = null
-        onStateChanged("disconnected")
+        try {
+            old?.close(1000, "user_stopped")
+        } catch (_: Exception) {}
+        updateState("disconnected")
     }
 
     fun sendResponse(reqId: String, payload: JSONObject) {
@@ -80,7 +100,15 @@ class RelaySocketClient(
 
     private fun openSocket() {
         handler.removeCallbacks(reconnectRunnable)
-        onStateChanged("connecting")
+        handler.removeCallbacks(pingRunnable)
+
+        val previous = webSocket
+        webSocket = null
+        if (previous != null) {
+            try { previous.close(1000, "reopening") } catch (_: Exception) {}
+        }
+
+        updateState("connecting")
         val wsUrl = config.relayUrl
             .replaceFirst("https://", "wss://")
             .replaceFirst("http://", "ws://") + "/ws/device"
@@ -90,15 +118,20 @@ class RelaySocketClient(
             .header("Authorization", "Bearer ${config.deviceId}:${config.deviceSecret}")
             .build()
 
-        webSocket = client.newWebSocket(req, object : WebSocketListener() {
+        val createdSocket = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
-                reconnectDelayMs = 2000L
-                onStateChanged("connected")
+                if (ws !== webSocket) {
+                    try { ws.close(1000, "stale_socket") } catch (_: Exception) {}
+                    return
+                }
+                reconnectDelayMs = 1500L
+                updateState("connected")
                 handler.removeCallbacks(pingRunnable)
                 handler.postDelayed(pingRunnable, 25000L)
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
+                if (ws !== webSocket) return
                 if (text == "pong" || text == "ping") return
                 try {
                     val obj = JSONObject(text)
@@ -118,25 +151,35 @@ class RelaySocketClient(
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                scheduleReconnect()
+                if (ws !== webSocket) return
+                webSocket = null
+                if (reason == "replaced_by_new_connection") {
+                    scheduleReconnect(3000L)
+                } else {
+                    scheduleReconnect(null)
+                }
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                scheduleReconnect()
+                if (ws !== webSocket) return
+                webSocket = null
+                scheduleReconnect(null)
             }
         })
+        webSocket = createdSocket
     }
 
-    private fun scheduleReconnect() {
+    private fun scheduleReconnect(overrideDelayMs: Long?) {
         handler.removeCallbacks(pingRunnable)
-        webSocket = null
+        handler.removeCallbacks(reconnectRunnable)
         if (!shouldRun) {
-            onStateChanged("disconnected")
+            updateState("disconnected")
             return
         }
-        onStateChanged("reconnecting")
-        handler.postDelayed(reconnectRunnable, reconnectDelayMs)
-        reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(20000L)
+        updateState("reconnecting")
+        val delayToUse = overrideDelayMs ?: reconnectDelayMs
+        handler.postDelayed(reconnectRunnable, delayToUse)
+        reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(15000L)
     }
 
     suspend fun createPairingCode(): PairingResult = withContext(Dispatchers.IO) {

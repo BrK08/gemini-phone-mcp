@@ -1,7 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 
 const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const SERVER_INFO = { name: "gemini-phone-mcp", version: "1.0.0" };
+const SERVER_INFO = { name: "gemini-phone-mcp", version: "1.1.0" };
+const RETRYABLE_CMDS = new Set(["get_device_status", "get_screen_elements", "wait_seconds"]);
 
 const TOOLS = [
   {
@@ -104,11 +105,12 @@ const TOOLS = [
   },
   {
     name: "open_app",
-    description: "Launch an installed Android application by package name or app name query (for example 'com.google.android.youtube' or 'YouTube'). Protected/banking apps prompt the user on-cursor before opening.",
+    description: "Open an installed Android app by name or package (e.g. 'Spotify' or 'YouTube'). When visual_tap is true (default), goes to home screen if needed, moves the Gemini cursor to the app icon and taps it visibly, falling back to direct launch if the icon is not on the first home page.",
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Exact package name or human-readable app name." }
+        query: { type: "string", description: "Exact package name or human-readable app name." },
+        visual_tap: { type: "boolean", description: "Visibly move cursor and tap app icon on home screen when found. Default true." }
       },
       required: ["query"],
       additionalProperties: false
@@ -247,68 +249,22 @@ function renderAuthorizeHtml({ clientName, params, errorMsg = "" }) {
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Gemini Phone MCP — Cihaz Yetkilendirme</title>
   <style>
-    :root {
-      --bg: #0b0f17;
-      --card: #121826;
-      --border: #232d42;
-      --text: #eef2ff;
-      --muted: #94a3b8;
-      --accent1: #4f8cff;
-      --accent2: #a855f7;
-    }
+    :root { --bg:#0b0f17; --card:#121826; --border:#232d42; --text:#eef2ff; --muted:#94a3b8; --accent1:#4f8cff; --accent2:#a855f7; }
     * { box-sizing: border-box; }
-    body {
-      margin: 0; min-height: 100vh; display: grid; place-items: center;
-      background: radial-gradient(circle at 20% 20%, rgba(79,140,255,0.14), transparent 45%),
-                  radial-gradient(circle at 80% 80%, rgba(168,85,247,0.14), transparent 45%),
-                  var(--bg);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      color: var(--text); padding: 20px;
-    }
-    .card {
-      width: 100%; max-width: 420px; background: var(--card);
-      border: 1px solid var(--border); border-radius: 20px; padding: 28px;
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
-    }
-    .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
-    .brand-icon {
-      width: 44px; height: 44px; border-radius: 14px;
-      background: linear-gradient(135deg, rgba(79,140,255,0.2), rgba(168,85,247,0.22));
-      border: 1px solid rgba(139,92,246,0.35); display: grid; place-items: center; flex-shrink: 0;
-    }
-    h1 { font-size: 19px; margin: 0 0 3px; font-weight: 600; }
-    .sub { font-size: 13px; color: var(--muted); margin: 0; }
-    .client-pill {
-      display: inline-flex; align-items: center; gap: 8px; font-size: 12px;
-      color: #c7d2fe; background: rgba(79,140,255,0.12);
-      border: 1px solid rgba(79,140,255,0.25); padding: 6px 12px;
-      border-radius: 999px; margin-bottom: 18px;
-    }
-    label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 8px; }
-    input[type="text"] {
-      width: 100%; padding: 14px 16px; border-radius: 12px;
-      border: 1px solid var(--border); background: #0d121d; color: var(--text);
-      font-size: 20px; letter-spacing: 3px; text-align: center;
-      text-transform: uppercase; font-weight: 600; outline: none;
-    }
-    input[type="text"]:focus { border-color: var(--accent1); }
-    .error {
-      margin-top: 12px; padding: 10px 12px; border-radius: 10px;
-      background: rgba(239,68,68,0.12); border: 1px solid rgba(239,68,68,0.35);
-      color: #fecaca; font-size: 13px; display: flex; align-items: center; gap: 8px;
-    }
-    button {
-      width: 100%; margin-top: 18px; padding: 14px; border: none; border-radius: 12px;
-      background: linear-gradient(135deg, var(--accent1), var(--accent2));
-      color: #fff; font-size: 15px; font-weight: 600; cursor: pointer;
-      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-    }
-    .perms {
-      margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border);
-      display: grid; gap: 10px; font-size: 12.5px; color: var(--muted);
-    }
-    .perm-row { display: flex; align-items: flex-start; gap: 10px; }
-    .perm-row svg { flex-shrink: 0; margin-top: 2px; }
+    body { margin:0; min-height:100vh; display:grid; place-items:center; background:radial-gradient(circle at 20% 20%, rgba(79,140,255,0.14), transparent 45%), radial-gradient(circle at 80% 80%, rgba(168,85,247,0.14), transparent 45%), var(--bg); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; color:var(--text); padding:20px; }
+    .card { width:100%; max-width:420px; background:var(--card); border:1px solid var(--border); border-radius:20px; padding:28px; box-shadow:0 24px 64px rgba(0,0,0,0.45); }
+    .brand { display:flex; align-items:center; gap:12px; margin-bottom:18px; }
+    .brand-icon { width:44px; height:44px; border-radius:14px; background:linear-gradient(135deg, rgba(79,140,255,0.2), rgba(168,85,247,0.22)); border:1px solid rgba(139,92,246,0.35); display:grid; place-items:center; flex-shrink:0; }
+    h1 { font-size:19px; margin:0 0 3px; font-weight:600; }
+    .sub { font-size:13px; color:var(--muted); margin:0; }
+    .client-pill { display:inline-flex; align-items:center; gap:8px; font-size:12px; color:#c7d2fe; background:rgba(79,140,255,0.12); border:1px solid rgba(79,140,255,0.25); padding:6px 12px; border-radius:999px; margin-bottom:18px; }
+    label { display:block; font-size:13px; color:var(--muted); margin-bottom:8px; }
+    input[type="text"] { width:100%; padding:14px 16px; border-radius:12px; border:1px solid var(--border); background:#0d121d; color:var(--text); font-size:20px; letter-spacing:3px; text-align:center; text-transform:uppercase; font-weight:600; outline:none; }
+    input[type="text"]:focus { border-color:var(--accent1); }
+    .error { margin-top:12px; padding:10px 12px; border-radius:10px; background:rgba(239,68,68,0.12); border:1px solid rgba(239,68,68,0.35); color:#fecaca; font-size:13px; display:flex; align-items:center; gap:8px; }
+    button { width:100%; margin-top:18px; padding:14px; border:none; border-radius:12px; background:linear-gradient(135deg, var(--accent1), var(--accent2)); color:#fff; font-size:15px; font-weight:600; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; gap:8px; }
+    .perms { margin-top:20px; padding-top:16px; border-top:1px solid var(--border); display:grid; gap:10px; font-size:12.5px; color:var(--muted); }
+    .perm-row { display:flex; align-items:flex-start; gap:10px; }
   </style>
 </head>
 <body>
@@ -316,11 +272,7 @@ function renderAuthorizeHtml({ clientName, params, errorMsg = "" }) {
     <div class="brand">
       <div class="brand-icon">
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-          <defs>
-            <linearGradient id="g" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-              <stop stop-color="#60A5FA"/><stop offset="0.5" stop-color="#A78BFA"/><stop offset="1" stop-color="#38BDF8"/>
-            </linearGradient>
-          </defs>
+          <defs><linearGradient id="g" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse"><stop stop-color="#60A5FA"/><stop offset="0.5" stop-color="#A78BFA"/><stop offset="1" stop-color="#38BDF8"/></linearGradient></defs>
           <path d="M12 2C12.8 7.4 16.6 11.2 22 12C16.6 12.8 12.8 16.6 12 22C11.2 16.6 7.4 12.8 2 12C7.4 11.2 11.2 7.4 12 2Z" fill="url(#g)"/>
         </svg>
       </div>
@@ -330,32 +282,18 @@ function renderAuthorizeHtml({ clientName, params, errorMsg = "" }) {
       </div>
     </div>
     <div class="client-pill">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-        <rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
-      </svg>
       <span>İstemci: ${escapeHtml(clientName || "Gemini MCP")}</span>
     </div>
     <form method="POST" action="/authorize">
       ${hiddenInputs}
       <label for="pairing_code">Android uygulamasındaki 8 haneli eşleştirme kodunu girin</label>
       <input id="pairing_code" name="pairing_code" type="text" placeholder="XXXX-XXXX" maxlength="9" autocomplete="one-time-code" required autofocus>
-      ${errorMsg ? `<div class="error"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg><span>${escapeHtml(errorMsg)}</span></div>` : ""}
-      <button type="submit">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/>
-        </svg>
-        Cihazı Güvenle Bağla
-      </button>
+      ${errorMsg ? `<div class="error"><span>${escapeHtml(errorMsg)}</span></div>` : ""}
+      <button type="submit">Cihazı Güvenle Bağla</button>
     </form>
     <div class="perms">
-      <div class="perm-row">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        <span>Oturum yalnızca bu kodun üretildiği tek cihaza bağlanır; başka kullanıcılarla izoledir.</span>
-      </div>
-      <div class="perm-row">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#a78bfa" stroke-width="2"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
-        <span>Şifreler, kartlar, IBAN, TCKN ve bankacılık onayları doğrudan telefonunuzda korunur; sunucuda ekran verisi saklanmaz.</span>
-      </div>
+      <div class="perm-row"><span>Oturum yalnızca bu kodun üretildiği tek cihaza bağlanır; başka kullanıcılarla izoledir.</span></div>
+      <div class="perm-row"><span>Şifreler, kartlar, IBAN, TCKN ve bankacılık onayları doğrudan telefonunuzda korunur; sunucuda ekran verisi saklanmaz.</span></div>
     </div>
   </div>
 </body>
@@ -647,7 +585,37 @@ export class PhoneRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.pending = new Map();
+    this.connectWaiters = [];
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  getActiveSocket(excludeWs = null) {
+    const sockets = this.ctx.getWebSockets().filter(
+      s => s !== excludeWs && (s.readyState === undefined || s.readyState === 1)
+    );
+    return sockets.length > 0 ? sockets[sockets.length - 1] : null;
+  }
+
+  waitForSocket(timeoutMs = 3500) {
+    const existing = this.getActiveSocket();
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve) => {
+      const waiter = { resolve, timer: null };
+      waiter.timer = setTimeout(() => {
+        const idx = this.connectWaiters.indexOf(waiter);
+        if (idx !== -1) this.connectWaiters.splice(idx, 1);
+        resolve(this.getActiveSocket());
+      }, timeoutMs);
+      this.connectWaiters.push(waiter);
+    });
+  }
+
+  notifyConnectWaiters(ws) {
+    while (this.connectWaiters.length > 0) {
+      const w = this.connectWaiters.shift();
+      clearTimeout(w.timer);
+      w.resolve(ws);
+    }
   }
 
   async fetch(request) {
@@ -657,24 +625,27 @@ export class PhoneRoom extends DurableObject {
       if (request.headers.get("Upgrade") !== "websocket") {
         return new Response("Expected WebSocket", { status: 426 });
       }
-      for (const oldWs of this.ctx.getWebSockets()) {
-        try { oldWs.close(1000, "replaced_by_new_connection"); } catch {}
-      }
+      const oldSockets = this.ctx.getWebSockets();
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server);
+      for (const oldWs of oldSockets) {
+        if (oldWs !== server) {
+          try { oldWs.close(1000, "replaced_by_new_connection"); } catch {}
+        }
+      }
+      this.notifyConnectWaiters(server);
       return new Response(null, { status: 101, webSocket: client });
     }
 
     if (url.pathname === "/command") {
-      const sockets = this.ctx.getWebSockets();
-      if (sockets.length === 0) {
+      const ws = this.getActiveSocket() || await this.waitForSocket(3500);
+      if (!ws) {
         return jsonResponse({
           ok: false,
           error: "Telefon şu an bağlı değil. Android uygulamasından Gemini Kontrol servisini aktif edin."
         }, 200);
       }
-      const ws = sockets[sockets.length - 1];
       const payload = await request.json();
       const reqId = crypto.randomUUID();
       const timeoutMs = Math.min(Math.max(Number(payload.timeoutMs || 28000), 3000), 29000);
@@ -687,7 +658,14 @@ export class PhoneRoom extends DurableObject {
             error: "Cihazdan yanıt zaman aşımına uğradı (onay verilmedi veya bağlantı koptu)."
           });
         }, timeoutMs);
-        this.pending.set(reqId, { resolve, timer });
+        this.pending.set(reqId, {
+          resolve,
+          timer,
+          ws,
+          cmd: payload.cmd,
+          args: payload.args || {},
+          retried: false
+        });
       });
 
       try {
@@ -738,10 +716,30 @@ export class PhoneRoom extends DurableObject {
   }
 
   async webSocketClose(ws) {
-    for (const [reqId, entry] of this.pending.entries()) {
-      clearTimeout(entry.timer);
-      entry.resolve({ ok: false, error: "Telefon bağlantısı kapandı." });
-      this.pending.delete(reqId);
+    for (const [reqId, entry] of Array.from(this.pending.entries())) {
+      if (entry.ws !== ws) continue;
+      if (RETRYABLE_CMDS.has(entry.cmd) && !entry.retried) {
+        entry.retried = true;
+        const nextWs = this.getActiveSocket(ws) || await this.waitForSocket(3500);
+        if (nextWs && nextWs !== ws && this.pending.has(reqId)) {
+          entry.ws = nextWs;
+          try {
+            nextWs.send(JSON.stringify({
+              type: "cmd",
+              reqId,
+              cmd: entry.cmd,
+              args: entry.args || {},
+              ts: Date.now()
+            }));
+            continue;
+          } catch {}
+        }
+      }
+      if (this.pending.has(reqId)) {
+        clearTimeout(entry.timer);
+        this.pending.delete(reqId);
+        entry.resolve({ ok: false, error: "Telefon bağlantısı kapandı." });
+      }
     }
   }
 
@@ -787,6 +785,7 @@ export default {
     if (url.pathname === "/" && request.method === "GET") {
       return jsonResponse({
         service: "Gemini Phone MCP Relay",
+        version: SERVER_INFO.version,
         status: "online",
         mcp_endpoint: origin + "/mcp",
         oauth_discovery: origin + "/.well-known/oauth-authorization-server",

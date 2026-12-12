@@ -19,9 +19,11 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.kreb.geminiphonemcp.MainActivity
 import com.kreb.geminiphonemcp.R
+import com.kreb.geminiphonemcp.net.GeminiDirectAgent
 import com.kreb.geminiphonemcp.net.RelaySocketClient
 import com.kreb.geminiphonemcp.overlay.ApprovalDecision
 import com.kreb.geminiphonemcp.overlay.GeminiCursorOverlay
@@ -56,6 +58,7 @@ class GeminiAccessibilityService : AccessibilityService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var config: SecurityConfig
     private lateinit var overlay: GeminiCursorOverlay
+    private lateinit var directAgent: GeminiDirectAgent
     private var socketClient: RelaySocketClient? = null
     @Volatile
     private var currentForegroundPkg: String = ""
@@ -64,14 +67,39 @@ class GeminiAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         config = SecurityConfig(this)
+        directAgent = GeminiDirectAgent(config)
         overlay = GeminiCursorOverlay(this) {
+            directAgent.cancel()
             config.remoteEnabled = false
             config.clearTempAllows()
             stopRelay()
             overlay.hide()
             notifyState("stopped_by_killswitch")
         }
+
+        overlay.onChatClear = {
+            directAgent.clearHistory()
+        }
+
+        overlay.onOpenGeminiApp = { draftText ->
+            if (draftText.isNotBlank()) {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("gemini_prompt", draftText))
+                Toast.makeText(this, "Komut panoya kopyalandı, Gemini açılıyor...", Toast.LENGTH_SHORT).show()
+            }
+            openOfficialGeminiApp()
+        }
+
+        overlay.onChatSend = { userMsg ->
+            scope.launch {
+                handleFloatingChatPrompt(userMsg)
+            }
+        }
+
         startForegroundPersistent()
+        if (config.chatBubbleEnabled) {
+            overlay.showChatBubble()
+        }
         if (config.remoteEnabled) {
             startRelay()
         }
@@ -88,10 +116,29 @@ class GeminiAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        directAgent.cancel()
         stopRelay()
-        if (::overlay.isInitialized) overlay.hide()
+        if (::overlay.isInitialized) {
+            overlay.hideChatBubble()
+            overlay.hide()
+        }
         scope.cancel()
         instance = null
+    }
+
+    fun refreshChatBubbleState() {
+        if (!::overlay.isInitialized) return
+        if (config.chatBubbleEnabled) {
+            overlay.showChatBubble()
+        } else {
+            overlay.hideChatBubble()
+        }
+    }
+
+    fun openFloatingChat() {
+        if (!::overlay.isInitialized) return
+        overlay.showChatBubble()
+        overlay.openChatWindow()
     }
 
     fun startRelay() {
@@ -117,10 +164,71 @@ class GeminiAccessibilityService : AccessibilityService() {
         socketClient?.start()
     }
 
+    fun restartRelay() {
+        config.remoteEnabled = true
+        if (socketClient == null) {
+            startRelay()
+        } else {
+            socketClient?.restart()
+        }
+    }
+
     fun stopRelay() {
         socketClient?.stop()
         if (::overlay.isInitialized) overlay.hide()
         notifyState("disconnected")
+    }
+
+    private suspend fun handleFloatingChatPrompt(userMsg: String) {
+        if (config.geminiApiKey.isBlank()) {
+            overlay.appendChatMessage(
+                false,
+                "Balon içi doğrudan çalıştırma için Gemini Phone MCP uygulamasından ücretsiz AI Studio API anahtarını ekle; ya da aşağıdaki 'Gemini Uygulamasında Aç' butonunu kullan."
+            )
+            return
+        }
+
+        config.remoteEnabled = true
+        overlay.setChatStatus("Çalıştırılıyor...")
+        overlay.temporarilyHideChatWindow()
+        overlay.show()
+        overlay.setStatus("Gemini düşünülüyor...", false)
+
+        val reply = directAgent.runUserPrompt(
+            userText = userMsg,
+            onStepStatus = { st -> overlay.setStatus(st, false) },
+            executeTool = { cmd, args -> handleCommand(cmd, args) }
+        )
+
+        overlay.appendChatMessage(false, reply)
+        overlay.setChatStatus("Uygulamadan çıkmadan komut ver")
+        if (connectionState != "connected") {
+            overlay.hide()
+        } else {
+            overlay.setStatus("Gemini Bağlı", false)
+        }
+        overlay.restoreChatWindowIfWasOpen()
+    }
+
+    private fun openOfficialGeminiApp() {
+        val candidates = listOf(
+            "com.google.android.apps.bard",
+            "com.google.android.googlequicksearchbox"
+        )
+        for (pkg in candidates) {
+            val intent = packageManager.getLaunchIntentForPackage(pkg)
+            if (intent != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+                return
+            }
+        }
+        try {
+            val assist = Intent(Intent.ACTION_ASSIST).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(assist)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Gemini uygulaması bulunamadı.", Toast.LENGTH_SHORT).show()
+        }
     }
 
     fun runVisualDemo() {
@@ -394,6 +502,7 @@ class GeminiAccessibilityService : AccessibilityService() {
 
             "open_app" -> {
                 val query = args.optString("query", "").trim()
+                val visualTap = args.optBoolean("visual_tap", config.visualAppTapEnabled)
                 if (query.isBlank()) return errorJson("Uygulama adı veya paket adı boş.")
                 val match = resolveAppPackage(query)
                     ?: return errorJson("Uygulama bulunamadı: $query")
@@ -412,17 +521,39 @@ class GeminiAccessibilityService : AccessibilityService() {
                 )
                 if (!approval.allowed) return errorJson(approval.reason)
 
-                overlay.setStatus("Açılıyor: ${match.second}", targetProtected)
-                val launchIntent = packageManager.getLaunchIntentForPackage(match.first)
-                    ?: return errorJson("Uygulama başlatılamıyor: ${match.second}")
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(launchIntent)
-                delay(700)
+                overlay.show()
+                var openedVisually = false
+                if (visualTap) {
+                    val currentPkg = rootInActiveWindow?.packageName?.toString() ?: currentForegroundPkg
+                    if (!isLauncherPackage(currentPkg)) {
+                        overlay.setStatus("Ana ekrana dönülüyor...", false)
+                        performGlobalAction(GLOBAL_ACTION_HOME)
+                        delay(580)
+                    }
+                    val iconCenter = findAppIconOnHomeScreen(match.second, query)
+                    if (iconCenter != null) {
+                        overlay.playTapPulse(iconCenter.first, iconCenter.second, "${match.second} açılıyor")
+                        delay(360)
+                        openedVisually = performTapGesture(iconCenter.first, iconCenter.second, 65L)
+                        delay(700)
+                    }
+                }
+
+                if (!openedVisually) {
+                    overlay.setStatus("Açılıyor: ${match.second}", targetProtected)
+                    val launchIntent = packageManager.getLaunchIntentForPackage(match.first)
+                        ?: return errorJson("Uygulama başlatılamıyor: ${match.second}")
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(launchIntent)
+                    delay(750)
+                }
+
                 overlay.setStatus("Gemini Bağlı", false)
                 JSONObject().apply {
                     put("ok", true)
                     put("package", match.first)
                     put("app_name", match.second)
+                    put("opened_via", if (openedVisually) "visual_tap" else "intent")
                 }
             }
 
@@ -441,6 +572,47 @@ class GeminiAccessibilityService : AccessibilityService() {
 
             else -> errorJson("Desteklenmeyen komut: $cmd")
         }
+    }
+
+    private fun isLauncherPackage(pkg: String?): Boolean {
+        if (pkg.isNullOrBlank()) return false
+        val p = pkg.lowercase()
+        return p.contains("launcher") || p.contains("miui.home") || p.contains("trebuchet") ||
+            p.contains("quickstep") || p.endsWith(".home") || p.contains("poco")
+    }
+
+    private fun findAppIconOnHomeScreen(appLabel: String, rawQuery: String): Pair<Float, Float>? {
+        val root = rootInActiveWindow ?: return null
+        val (w, h) = getScreenSize()
+        val target1 = appLabel.lowercase().trim()
+        val target2 = rawQuery.lowercase().trim()
+        var found: Pair<Float, Float>? = null
+
+        fun scan(node: AccessibilityNodeInfo?) {
+            if (node == null || found != null || !node.isVisibleToUser) return
+            if (node.packageName?.toString() == packageName) return
+            val t = node.text?.toString()?.lowercase()?.trim().orEmpty()
+            val d = node.contentDescription?.toString()?.lowercase()?.trim().orEmpty()
+            val matched = (t == target1 || d == target1 || t == target2 || d == target2)
+            if (matched) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                if (rect.width() > 20 && rect.height() > 20 && rect.left >= 0 && rect.top >= 0 && rect.right <= w && rect.bottom <= h) {
+                    found = ((rect.left + rect.right) / 2f) to ((rect.top + rect.bottom) / 2f)
+                    return
+                }
+            }
+            for (i in 0 until node.childCount) {
+                if (found != null) break
+                val child = node.getChild(i)
+                scan(child)
+                child?.recycle()
+            }
+        }
+
+        scan(root)
+        root.recycle()
+        return found
     }
 
     private data class PermissionCheckResult(val allowed: Boolean, val reason: String = "")
@@ -540,6 +712,7 @@ class GeminiAccessibilityService : AccessibilityService() {
         fun traverse(node: AccessibilityNodeInfo?) {
             if (node == null || elements.length() >= maxNodes) return
             if (!node.isVisibleToUser) return
+            if (node.packageName?.toString() == packageName) return
 
             val rect = Rect()
             node.getBoundsInScreen(rect)
@@ -598,6 +771,7 @@ class GeminiAccessibilityService : AccessibilityService() {
         var bestArea = Int.MAX_VALUE
         fun walk(node: AccessibilityNodeInfo?) {
             if (node == null || !node.isVisibleToUser) return
+            if (node.packageName?.toString() == packageName) return
             val rect = Rect()
             node.getBoundsInScreen(rect)
             if (rect.contains(x, y)) {

@@ -35,6 +35,7 @@ class SecurityConfig(context: Context) {
 
     companion object {
         const val DEFAULT_RELAY_URL = "https://gemini-phone-mcp.growacc-market.workers.dev"
+        const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
         val DEFAULT_PROTECTED_PACKAGES: Set<String> = setOf(
             "com.ziraat.ziraatmobil",
@@ -82,7 +83,7 @@ class SecurityConfig(context: Context) {
             "com.google.android.permissioncontroller",
             "com.android.permissioncontroller",
             "com.android.packageinstaller",
-            "com.google.android.packageinstaller"
+            "com.android.packageinstaller"
         )
 
         val SENSITIVE_KEYWORDS: List<String> = listOf(
@@ -146,6 +147,23 @@ class SecurityConfig(context: Context) {
     var remoteEnabled: Boolean
         get() = prefs.getBoolean("remote_enabled", true)
         set(value) = prefs.edit().putBoolean("remote_enabled", value).apply()
+
+    var chatBubbleEnabled: Boolean
+        get() = prefs.getBoolean("chat_bubble_enabled", true)
+        set(value) = prefs.edit().putBoolean("chat_bubble_enabled", value).apply()
+
+    var visualAppTapEnabled: Boolean
+        get() = prefs.getBoolean("visual_app_tap_enabled", true)
+        set(value) = prefs.edit().putBoolean("visual_app_tap_enabled", value).apply()
+
+    var geminiApiKey: String
+        get() = prefs.getString("gemini_api_key", "")?.trim().orEmpty()
+        set(value) = prefs.edit().putString("gemini_api_key", value.trim()).apply()
+
+    var geminiModel: String
+        get() = prefs.getString("gemini_model", DEFAULT_GEMINI_MODEL)?.trim().takeIf { !it.isNullOrBlank() }
+            ?: DEFAULT_GEMINI_MODEL
+        set(value) = prefs.edit().putString("gemini_model", value.trim().ifBlank { DEFAULT_GEMINI_MODEL }).apply()
 
     fun getProtectedPackages(): MutableSet<String> {
         val custom = prefs.getStringSet("custom_protected_pkgs", emptySet()) ?: emptySet()

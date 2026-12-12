@@ -23,13 +23,17 @@ import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import com.kreb.geminiphonemcp.R
 import kotlinx.coroutines.CompletableDeferred
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -54,6 +58,19 @@ class GeminiCursorOverlay(
     private var approvalView: View? = null
     private var approvalTimerAnimator: ValueAnimator? = null
     private var currentDeferred: CompletableDeferred<ApprovalDecision>? = null
+
+    private var chatBubbleView: View? = null
+    private var chatWindowView: View? = null
+    private var chatMessagesContainer: LinearLayout? = null
+    private var chatScrollView: ScrollView? = null
+    private var chatInputEdit: EditText? = null
+    private var chatStatusText: TextView? = null
+    private val chatHistoryItems = mutableListOf<Pair<Boolean, String>>()
+    private var chatWasOpenBeforeTempHide = false
+
+    var onChatSend: ((String) -> Unit)? = null
+    var onChatClear: (() -> Unit)? = null
+    var onOpenGeminiApp: ((String) -> Unit)? = null
 
     private var screenWidth = 1080
     private var screenHeight = 2400
@@ -129,6 +146,344 @@ class GeminiCursorOverlay(
             }
             killSwitchView = null
         }
+    }
+
+    fun showChatBubble() {
+        mainHandler.post {
+            if (!canDrawOverlays() || chatBubbleView != null) return@post
+            refreshScreenMetrics()
+
+            val bubble = LinearLayout(context).apply {
+                gravity = Gravity.CENTER
+                background = ContextCompat.getDrawable(context, R.drawable.bg_chat_bubble)
+                elevation = dp(10).toFloat()
+                addView(ImageView(context).apply {
+                    setImageResource(R.drawable.ic_gemini_sparkle)
+                    layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+                })
+            }
+
+            val size = dp(50)
+            val params = WindowManager.LayoutParams(
+                size,
+                size,
+                overlayWindowType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.END
+                x = dp(12)
+                y = (screenHeight * 0.42f).toInt()
+            }
+
+            var initialX = 0
+            var initialY = 0
+            var touchX = 0f
+            var touchY = 0f
+            var moved = false
+
+            bubble.setOnTouchListener { _, event ->
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        initialX = params.x
+                        initialY = params.y
+                        touchX = event.rawX
+                        touchY = event.rawY
+                        moved = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (touchX - event.rawX).toInt()
+                        val dy = (event.rawY - touchY).toInt()
+                        if (abs(dx) > dp(6) || abs(dy) > dp(6)) moved = true
+                        params.x = (initialX + dx).coerceIn(dp(6), max(dp(6), screenWidth - size - dp(6)))
+                        params.y = (initialY + dy).coerceIn(dp(44), max(dp(44), screenHeight - size - dp(60)))
+                        try { wm.updateViewLayout(bubble, params) } catch (_: Exception) {}
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (!moved) {
+                            if (chatWindowView == null) openChatWindow() else closeChatWindow()
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+
+            try {
+                wm.addView(bubble, params)
+                chatBubbleView = bubble
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun hideChatBubble() {
+        mainHandler.post {
+            closeChatWindow()
+            chatBubbleView?.let {
+                try { wm.removeView(it) } catch (_: Exception) {}
+            }
+            chatBubbleView = null
+        }
+    }
+
+    fun openChatWindow() {
+        mainHandler.post {
+            if (!canDrawOverlays()) return@post
+            refreshScreenMetrics()
+            if (chatWindowView != null) {
+                chatWindowView?.visibility = View.VISIBLE
+                return@post
+            }
+
+            val winWidth = min((screenWidth * 0.90f).toInt(), dp(348))
+            val winHeight = min((screenHeight * 0.46f).toInt(), dp(390))
+
+            val root = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                background = ContextCompat.getDrawable(context, R.drawable.bg_chat_window)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                elevation = dp(14).toFloat()
+            }
+
+            val header = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 0, 0, dp(8))
+            }
+            header.addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_gemini_sparkle)
+                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(8) }
+            })
+            val titleCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                addView(TextView(context).apply {
+                    text = "Gemini Hızlı Sohbet"
+                    setTextColor(Color.parseColor("#F8FAFC"))
+                    textSize = 14f
+                    typeface = Typeface.DEFAULT_BOLD
+                })
+                chatStatusText = TextView(context).apply {
+                    text = "Uygulamadan çıkmadan komut ver"
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    textSize = 11f
+                }
+                addView(chatStatusText)
+            }
+            header.addView(titleCol)
+
+            val clearBtn = TextView(context).apply {
+                text = "Temizle"
+                setTextColor(Color.parseColor("#93C5FD"))
+                textSize = 11.5f
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                setOnClickListener {
+                    chatHistoryItems.clear()
+                    chatMessagesContainer?.removeAllViews()
+                    onChatClear?.invoke()
+                    appendChatMessage(false, "Sohbet temizlendi. Yeni komutunu yazabilirsin.")
+                }
+            }
+            header.addView(clearBtn)
+
+            val closeBtn = ImageView(context).apply {
+                setImageResource(R.drawable.ic_close)
+                setColorFilter(Color.parseColor("#CBD5E1"))
+                setPadding(dp(6), dp(6), dp(6), dp(6))
+                layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+                setOnClickListener { closeChatWindow() }
+            }
+            header.addView(closeBtn)
+            root.addView(header)
+
+            val scroll = ScrollView(context).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                )
+            }
+            val msgContainer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(4), 0, dp(4))
+            }
+            scroll.addView(msgContainer)
+            root.addView(scroll)
+
+            chatScrollView = scroll
+            chatMessagesContainer = msgContainer
+
+            if (chatHistoryItems.isEmpty()) {
+                chatHistoryItems.add(false to "Merhaba! Ekranından çıkmadan bana komut verebilirsin (ör. \"Spotify'ı aç ve beğenilenlerden 10 şarkı söyle\").")
+            }
+            for ((isUser, txt) in chatHistoryItems) {
+                addBubbleRow(msgContainer, isUser, txt)
+            }
+
+            val inputRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(8), 0, 0)
+            }
+
+            val input = EditText(context).apply {
+                hint = "Gemini'ye komut yaz..."
+                setHintTextColor(Color.parseColor("#64748B"))
+                setTextColor(Color.parseColor("#F8FAFC"))
+                textSize = 13.5f
+                background = ContextCompat.getDrawable(context, R.drawable.bg_code_box)
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                maxLines = 3
+                imeOptions = EditorInfo.IME_ACTION_SEND
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(6)
+                }
+            }
+            chatInputEdit = input
+
+            fun triggerSend() {
+                val msg = input.text?.toString()?.trim().orEmpty()
+                if (msg.isBlank()) return
+                input.setText("")
+                appendChatMessage(true, msg)
+                onChatSend?.invoke(msg)
+            }
+
+            input.setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND) {
+                    triggerSend()
+                    true
+                } else false
+            }
+
+            val sendBtn = LinearLayout(context).apply {
+                gravity = Gravity.CENTER
+                background = ContextCompat.getDrawable(context, R.drawable.bg_btn_primary)
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                addView(ImageView(context).apply {
+                    setImageResource(R.drawable.ic_send)
+                    layoutParams = LinearLayout.LayoutParams(dp(18), dp(18))
+                })
+                setOnClickListener { triggerSend() }
+            }
+            inputRow.addView(input)
+            inputRow.addView(sendBtn)
+            root.addView(inputRow)
+
+            val footerRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, dp(6), 0, 0)
+            }
+            val openGeminiBtn = TextView(context).apply {
+                text = "Gemini Uygulamasında Aç"
+                setTextColor(Color.parseColor("#93C5FD"))
+                textSize = 11.5f
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = ContextCompat.getDrawable(context, R.drawable.bg_btn_outline)
+                setOnClickListener {
+                    val draft = input.text?.toString()?.trim().orEmpty()
+                    closeChatWindow()
+                    onOpenGeminiApp?.invoke(draft)
+                }
+            }
+            footerRow.addView(openGeminiBtn)
+            root.addView(footerRow)
+
+            val params = WindowManager.LayoutParams(
+                winWidth,
+                winHeight,
+                overlayWindowType(),
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = dp(76)
+                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            }
+
+            try {
+                wm.addView(root, params)
+                chatWindowView = root
+                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun closeChatWindow() {
+        mainHandler.post {
+            chatWindowView?.let {
+                try { wm.removeView(it) } catch (_: Exception) {}
+            }
+            chatWindowView = null
+            chatMessagesContainer = null
+            chatScrollView = null
+            chatInputEdit = null
+            chatStatusText = null
+        }
+    }
+
+    fun temporarilyHideChatWindow() {
+        mainHandler.post {
+            if (chatWindowView != null) {
+                chatWasOpenBeforeTempHide = true
+                closeChatWindow()
+            }
+        }
+    }
+
+    fun restoreChatWindowIfWasOpen() {
+        mainHandler.post {
+            if (chatWasOpenBeforeTempHide) {
+                chatWasOpenBeforeTempHide = false
+                openChatWindow()
+            }
+        }
+    }
+
+    fun appendChatMessage(isUser: Boolean, text: String) {
+        mainHandler.post {
+            chatHistoryItems.add(isUser to text)
+            while (chatHistoryItems.size > 30) chatHistoryItems.removeAt(0)
+            chatMessagesContainer?.let { container ->
+                addBubbleRow(container, isUser, text)
+                chatScrollView?.post { chatScrollView?.fullScroll(View.FOCUS_DOWN) }
+            }
+        }
+    }
+
+    fun setChatStatus(label: String) {
+        mainHandler.post {
+            chatStatusText?.text = label
+        }
+    }
+
+    private fun addBubbleRow(container: LinearLayout, isUser: Boolean, text: String) {
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = if (isUser) Gravity.END else Gravity.START
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        }
+        val tv = TextView(context).apply {
+            this.text = text
+            setTextColor(if (isUser) Color.WHITE else Color.parseColor("#E2E8F0"))
+            textSize = 12.5f
+            background = ContextCompat.getDrawable(
+                context,
+                if (isUser) R.drawable.bg_msg_user else R.drawable.bg_msg_bot
+            )
+            setPadding(dp(11), dp(8), dp(11), dp(8))
+            maxWidth = dp(268)
+        }
+        row.addView(tv)
+        container.addView(row)
     }
 
     fun setStatus(label: String, warning: Boolean = false) {
@@ -385,7 +740,7 @@ class GeminiCursorOverlay(
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dy = (event.rawY - initialTouchY).toInt()
-                    if (kotlin.math.abs(dy) > dp(6)) moved = true
+                    if (abs(dy) > dp(6)) moved = true
                     params.y = (initialY + dy).coerceIn(dp(48), max(dp(48), screenHeight - dp(120)))
                     try { wm.updateViewLayout(pill, params) } catch (_: Exception) {}
                     true

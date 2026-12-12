@@ -1,38 +1,92 @@
 import { DurableObject } from "cloudflare:workers";
 
 const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const SERVER_INFO = { name: "gemini-phone-mcp", version: "1.1.0" };
-const RETRYABLE_CMDS = new Set(["get_device_status", "get_screen_elements", "wait_seconds"]);
+const SERVER_INFO = { name: "gemini-phone-mcp", version: "1.3.0" };
+const RETRYABLE_CMDS = new Set(["get_device_status", "get_screen_elements", "wait_seconds", "phone_read"]);
 
 const TOOLS = [
   {
-    name: "get_device_status",
-    description: "Check whether the Android phone is online, its screen dimensions, active foreground package, permission mode (full_auto, semi_auto, restrictive), and privacy shield state.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false }
-  },
-  {
-    name: "get_screen_elements",
-    description: "Read the current Android screen UI accessibility tree as compact JSON (clickable, editable, scrollable elements with bounds and center coordinates). Passwords, IBANs, credit card numbers, TCKN, and OTP codes are automatically masked on-device before leaving the phone.",
+    name: "phone_read",
+    description: "Read device status, read visible UI elements on the screen (with passwords, IBAN, card numbers, TCKN, and OTP masked on-device), or wait briefly and read the updated screen.",
     inputSchema: {
       type: "object",
       properties: {
+        mode: {
+          type: "string",
+          enum: ["status", "screen", "wait"],
+          description: "status: device/foreground info; screen: UI elements with coordinates; wait: pause then read screen. Default: screen."
+        },
         include_non_interactive: {
           type: "boolean",
-          description: "Include static readable text labels in addition to interactive controls. Default true."
+          description: "Include static readable text labels. Default true."
+        },
+        seconds: {
+          type: "number",
+          description: "Seconds to wait when mode is 'wait' (1 to 5, default 1.5)."
         }
       },
       additionalProperties: false
     }
   },
   {
-    name: "tap",
-    description: "Move the Gemini cursor smoothly to (x, y) and tap. If the target is inside a banking/protected app or requires confirmation under the user's active permission mode, an on-cursor Allow/Deny card appears on the phone.",
+    name: "phone_act",
+    description: "Perform a screen or device action with the Gemini cursor: tap, long_press, swipe, type_text, press_system_key, open_app, or show_summary (display a short max-2-line completion summary on the phone).",
     inputSchema: {
       type: "object",
       properties: {
-        x: { type: "number", description: "Horizontal pixel coordinate on screen." },
-        y: { type: "number", description: "Vertical pixel coordinate on screen." },
-        label: { type: "string", description: "Short human-readable description of what is being tapped (shown on the cursor badge and approval prompt)." }
+        action: {
+          type: "string",
+          enum: ["tap", "long_press", "swipe", "type_text", "press_system_key", "open_app", "show_summary"],
+          description: "Action to execute."
+        },
+        x: { type: "number", description: "Target X coordinate for tap, long_press, or type_text." },
+        y: { type: "number", description: "Target Y coordinate for tap, long_press, or type_text." },
+        x1: { type: "number", description: "Swipe start X." },
+        y1: { type: "number", description: "Swipe start Y." },
+        x2: { type: "number", description: "Swipe end X." },
+        y2: { type: "number", description: "Swipe end Y." },
+        duration_ms: { type: "number", description: "Duration in ms for swipe or long_press." },
+        text: { type: "string", description: "Text to type (for type_text) or concise summary text (for show_summary)." },
+        clear_first: { type: "boolean", description: "Replace existing field text before typing. Default true." },
+        submit: { type: "boolean", description: "Press IME enter after typing. Default false." },
+        key: {
+          type: "string",
+          enum: ["back", "home", "recents", "notifications", "quick_settings"],
+          description: "System key for press_system_key."
+        },
+        query: { type: "string", description: "App name or package name for open_app." },
+        visual_tap: { type: "boolean", description: "Visibly tap icon on home screen when found. Default true." },
+        label: { type: "string", description: "Short label shown on cursor badge." }
+      },
+      required: ["action"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "get_device_status",
+    description: "Check whether the Android phone is online, its screen dimensions, active foreground package, permission mode, and privacy shield state.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false }
+  },
+  {
+    name: "get_screen_elements",
+    description: "Read the current Android screen UI accessibility tree as compact JSON with center coordinates.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        include_non_interactive: { type: "boolean", description: "Include static readable text labels. Default true." }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: "tap",
+    description: "Move the Gemini cursor smoothly to (x, y) and tap.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        x: { type: "number" },
+        y: { type: "number" },
+        label: { type: "string" }
       },
       required: ["x", "y"],
       additionalProperties: false
@@ -44,10 +98,10 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        x: { type: "number", description: "Horizontal pixel coordinate." },
-        y: { type: "number", description: "Vertical pixel coordinate." },
-        duration_ms: { type: "number", description: "Hold duration in milliseconds (default 700)." },
-        label: { type: "string", description: "Short label shown on the cursor badge." }
+        x: { type: "number" },
+        y: { type: "number" },
+        duration_ms: { type: "number" },
+        label: { type: "string" }
       },
       required: ["x", "y"],
       additionalProperties: false
@@ -59,12 +113,12 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        x1: { type: "number", description: "Start X coordinate." },
-        y1: { type: "number", description: "Start Y coordinate." },
-        x2: { type: "number", description: "End X coordinate." },
-        y2: { type: "number", description: "End Y coordinate." },
-        duration_ms: { type: "number", description: "Swipe duration in milliseconds (default 350)." },
-        label: { type: "string", description: "Short label shown on the cursor badge." }
+        x1: { type: "number" },
+        y1: { type: "number" },
+        x2: { type: "number" },
+        y2: { type: "number" },
+        duration_ms: { type: "number" },
+        label: { type: "string" }
       },
       required: ["x1", "y1", "x2", "y2"],
       additionalProperties: false
@@ -76,12 +130,12 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        text: { type: "string", description: "Text to input." },
-        x: { type: "number", description: "Optional X coordinate of the input field to focus before typing." },
-        y: { type: "number", description: "Optional Y coordinate of the input field to focus before typing." },
-        clear_first: { type: "boolean", description: "Replace existing field text instead of appending. Default true." },
-        submit: { type: "boolean", description: "Attempt IME submit/enter after typing. Default false." },
-        label: { type: "string", description: "Short description shown on the cursor badge." }
+        text: { type: "string" },
+        x: { type: "number" },
+        y: { type: "number" },
+        clear_first: { type: "boolean" },
+        submit: { type: "boolean" },
+        label: { type: "string" }
       },
       required: ["text"],
       additionalProperties: false
@@ -93,11 +147,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        key: {
-          type: "string",
-          enum: ["back", "home", "recents", "notifications", "quick_settings"],
-          description: "System navigation key to press."
-        }
+        key: { type: "string", enum: ["back", "home", "recents", "notifications", "quick_settings"] }
       },
       required: ["key"],
       additionalProperties: false
@@ -105,12 +155,12 @@ const TOOLS = [
   },
   {
     name: "open_app",
-    description: "Open an installed Android app by name or package (e.g. 'Spotify' or 'YouTube'). When visual_tap is true (default), goes to home screen if needed, moves the Gemini cursor to the app icon and taps it visibly, falling back to direct launch if the icon is not on the first home page.",
+    description: "Open an installed Android app by name or package.",
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Exact package name or human-readable app name." },
-        visual_tap: { type: "boolean", description: "Visibly move cursor and tap app icon on home screen when found. Default true." }
+        query: { type: "string" },
+        visual_tap: { type: "boolean" }
       },
       required: ["query"],
       additionalProperties: false
@@ -118,14 +168,26 @@ const TOOLS = [
   },
   {
     name: "wait_seconds",
-    description: "Pause briefly (1 to 5 seconds) to let a screen or animation finish loading, then optionally return the updated screen elements.",
+    description: "Pause briefly (1 to 5 seconds) to let a screen or animation finish loading.",
     inputSchema: {
       type: "object",
       properties: {
-        seconds: { type: "number", description: "Seconds to wait (clamped between 1 and 5)." },
-        return_screen: { type: "boolean", description: "If true, returns the fresh UI tree after waiting. Default true." }
+        seconds: { type: "number" },
+        return_screen: { type: "boolean" }
       },
       required: ["seconds"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "show_summary",
+    description: "Show a concise max-2-line summary on the phone screen when a task finishes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string" }
+      },
+      required: ["text"],
       additionalProperties: false
     }
   }
@@ -748,6 +810,81 @@ export class PhoneRoom extends DurableObject {
   }
 }
 
+function normalizeUnifiedTool(toolName, rawArgs) {
+  const args = rawArgs && typeof rawArgs === "object" ? { ...rawArgs } : {};
+  if (toolName === "phone_read") {
+    const mode = String(args.mode || "screen").toLowerCase();
+    if (mode === "status") {
+      return { cmd: "get_device_status", args: {} };
+    }
+    if (mode === "wait") {
+      return {
+        cmd: "wait_seconds",
+        args: {
+          seconds: args.seconds ?? 1.5,
+          return_screen: true
+        }
+      };
+    }
+    return {
+      cmd: "get_screen_elements",
+      args: {
+        include_non_interactive: args.include_non_interactive ?? true
+      }
+    };
+  }
+
+  if (toolName === "phone_act") {
+    const act = String(args.action || "").toLowerCase();
+    if (act === "tap") {
+      return { cmd: "tap", args: { x: args.x, y: args.y, label: args.label || "" } };
+    }
+    if (act === "long_press") {
+      return {
+        cmd: "long_press",
+        args: { x: args.x, y: args.y, duration_ms: args.duration_ms ?? 850, label: args.label || "" }
+      };
+    }
+    if (act === "swipe") {
+      return {
+        cmd: "swipe",
+        args: {
+          x1: args.x1, y1: args.y1, x2: args.x2, y2: args.y2,
+          duration_ms: args.duration_ms ?? 680,
+          label: args.label || ""
+        }
+      };
+    }
+    if (act === "type_text") {
+      return {
+        cmd: "type_text",
+        args: {
+          text: args.text ?? "",
+          x: args.x,
+          y: args.y,
+          clear_first: args.clear_first ?? true,
+          submit: args.submit ?? false,
+          label: args.label || ""
+        }
+      };
+    }
+    if (act === "press_system_key") {
+      return { cmd: "press_system_key", args: { key: args.key || "" } };
+    }
+    if (act === "open_app") {
+      return {
+        cmd: "open_app",
+        args: { query: args.query || "", visual_tap: args.visual_tap ?? true }
+      };
+    }
+    if (act === "show_summary") {
+      return { cmd: "show_summary", args: { text: args.text || args.label || "Görev tamamlandı." } };
+    }
+  }
+
+  return { cmd: toolName, args };
+}
+
 async function parseTokenRequestBody(request) {
   const ct = (request.headers.get("Content-Type") || "").toLowerCase();
   let params = {};
@@ -1018,11 +1155,12 @@ export default {
             error: { code: -32602, message: "Unknown tool: " + String(toolName) }
           });
         }
+        const normalized = normalizeUnifiedTool(toolName, toolArgs);
         const roomStub = env.PHONE_ROOM.get(env.PHONE_ROOM.idFromName(tokenInfo.device_id));
         const cmdRes = await roomStub.fetch(internalUrl(request, "/command"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cmd: toolName, args: toolArgs, timeoutMs: 28000 })
+          body: JSON.stringify({ cmd: normalized.cmd, args: normalized.args, timeoutMs: 28000 })
         });
         const cmdData = await cmdRes.json();
         return jsonResponse({

@@ -254,7 +254,7 @@ class GeminiAccessibilityService : AccessibilityService() {
         var inputNode: AccessibilityNodeInfo? = null
         var tappedPromptTrigger = false
 
-        for (attempt in 0 until 15) {
+        for (attempt in 0 until 18) {
             delay(320)
             val root = rootInActiveWindow ?: continue
             val pkg = root.packageName?.toString().orEmpty()
@@ -291,14 +291,20 @@ class GeminiAccessibilityService : AccessibilityService() {
         val iy = (inputRect.top + inputRect.bottom) / 2f
         overlay.playTyping(ix, iy, "Komut aktarılıyor")
 
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, finalPrompt)
-        }
-        var setOk = inputNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        var setOk = injectTextIntoNode(inputNode, finalPrompt, clearFirst = true)
         if (!setOk) {
-            inputNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            delay(160)
-            setOk = inputNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            val (w, h) = getScreenSize()
+            val tx = if (ix > 10f && iy > 10f) ix else w * 0.45f
+            val ty = if (ix > 10f && iy > 10f) iy else h * 0.85f
+            performTapGesture(tx, ty, 65L)
+            delay(260)
+            val rootFocused = rootInActiveWindow
+            val focusedNow = rootFocused?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(rootFocused)
+            if (focusedNow != null) {
+                setOk = injectTextIntoNode(focusedNow, finalPrompt, clearFirst = true)
+                focusedNow.recycle()
+            }
+            rootFocused?.recycle()
         }
         inputNode.recycle()
 
@@ -308,29 +314,41 @@ class GeminiAccessibilityService : AccessibilityService() {
             return
         }
 
-        delay(420)
-        val rootAfter = rootInActiveWindow
-        val sendRect = rootAfter?.let {
-            findClickableRectByKeywords(it, listOf("gönder", "gonder", "send", "ilet", "submit"))
-        }
-        rootAfter?.recycle()
+        delay(480)
+        var sent = false
+        for (sendAttempt in 0 until 3) {
+            val rootAfter = rootInActiveWindow
+            val sendRect = rootAfter?.let {
+                findClickableRectByKeywords(
+                    it,
+                    listOf("gönder", "gonder", "send", "ilet", "submit", "yanıtla", "yanitla")
+                )
+            }
+            rootAfter?.recycle()
 
-        if (sendRect != null) {
-            val sx = (sendRect.left + sendRect.right) / 2f
-            val sy = (sendRect.top + sendRect.bottom) / 2f
-            overlay.playTapAndAwaitArrival(sx, sy, "Gönderiliyor")
-            performTapGesture(sx, sy, 65L)
-        } else {
+            if (sendRect != null) {
+                val sx = (sendRect.left + sendRect.right) / 2f
+                val sy = (sendRect.top + sendRect.bottom) / 2f
+                overlay.playTapAndAwaitArrival(sx, sy, "Gönderiliyor")
+                sent = performTapGesture(sx, sy, 70L)
+                if (sent) break
+            }
+            delay(220)
+        }
+
+        if (!sent) {
             val rootIme = rootInActiveWindow
-            val focused = rootIme?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            if (focused != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            val focused = rootIme?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(rootIme)
+            if (focused != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                }
                 focused.recycle()
             }
             rootIme?.recycle()
         }
 
-        delay(480L)
+        delay(550L)
         returnToPreviousAppIfNeeded()
         overlay.enterThinking()
     }
@@ -357,10 +375,27 @@ class GeminiAccessibilityService : AccessibilityService() {
         if (node == null || !node.isVisibleToUser) return null
         val t = node.text?.toString()?.lowercase().orEmpty()
         val d = node.contentDescription?.toString()?.lowercase().orEmpty()
-        if (node.isClickable && keywords.any { t.contains(it) || d.contains(it) }) {
-            val r = Rect()
-            node.getBoundsInScreen(r)
-            if (r.width() > 16 && r.height() > 16) return r
+        val isSendLike = keywords.any { t.contains(it) || d.contains(it) }
+        if (isSendLike && !d.contains("ses") && !d.contains("mikrofon") && !d.contains("voice") && !d.contains("audio")) {
+            if (node.isClickable) {
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                if (r.width() > 16 && r.height() > 16) return r
+            }
+            var p = node.parent
+            var depth = 0
+            while (p != null && depth < 3) {
+                if (p.isClickable) {
+                    val r = Rect()
+                    p.getBoundsInScreen(r)
+                    if (r.width() > 16 && r.height() > 16) return r
+                }
+                val next = p.parent
+                p.recycle()
+                p = next
+                depth++
+            }
+            p?.recycle()
         }
         for (i in 0 until node.childCount) {
             val c = node.getChild(i)
@@ -466,6 +501,12 @@ class GeminiAccessibilityService : AccessibilityService() {
         val mode = config.permissionMode
 
         return when (cmd) {
+            "show_summary" -> {
+                val summaryText = args.optString("text", "Görev tamamlandı.")
+                overlay.showTaskSummary(summaryText)
+                JSONObject().apply { put("ok", true); put("action", "show_summary") }
+            }
+
             "get_device_status" -> {
                 val (w, h) = getScreenSize()
                 JSONObject().apply {
@@ -609,11 +650,11 @@ class GeminiAccessibilityService : AccessibilityService() {
                 if (hasCoords) {
                     overlay.playTapAndAwaitArrival(tx, ty, "Alana odaklanılıyor")
                     performTapGesture(tx, ty, 65L)
-                    delay(340)
+                    delay(360)
                 }
                 overlay.playTyping(tx, ty, "Metin yazılıyor")
-                delay(240)
-                val ok = performUnicodeInput(text, clearFirst, submit)
+                delay(220)
+                val ok = performUnicodeInput(text, clearFirst, submit, tx, ty)
                 delay(220)
                 overlay.enterThinking()
                 JSONObject().apply { put("ok", ok); put("action", "type_text") }
@@ -679,18 +720,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                         delay(650)
                     }
                     overlay.playScanning("${match.second} aranıyor")
-                    var iconCenter = findAppIconOnHomeScreen(match.second, query)
-
-                    if (iconCenter == null) {
-                        for (page in 0..1) {
-                            overlay.playSwipeAndAwaitArrival(w * 0.16f, h * 0.5f, w * 0.84f, h * 0.5f, 650L, "Sol sayfa taranıyor")
-                            performSwipeGesture(w * 0.16f, h * 0.5f, w * 0.84f, h * 0.5f, 650L)
-                            delay(500)
-                            iconCenter = findAppIconOnHomeScreen(match.second, query)
-                            if (iconCenter != null) break
-                        }
-                    }
-
+                    val iconCenter = findAppIconOnHomeScreen(match.second, query)
                     if (iconCenter != null) {
                         overlay.playTapAndAwaitArrival(iconCenter.first, iconCenter.second, "${match.second} açılıyor")
                         openedVisually = performTapGesture(iconCenter.first, iconCenter.second, 70L)
@@ -1002,29 +1032,49 @@ class GeminiAccessibilityService : AccessibilityService() {
         return def.await()
     }
 
-    private fun performUnicodeInput(text: String, clearFirst: Boolean, submit: Boolean): Boolean {
+    private fun injectTextIntoNode(target: AccessibilityNodeInfo, text: String, clearFirst: Boolean): Boolean {
+        val finalText = if (clearFirst) text else (target.text?.toString().orEmpty() + text)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, finalText)
+        }
+        if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            return true
+        }
+        try {
+            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val prevClip = cm.primaryClip
+            cm.setPrimaryClip(ClipData.newPlainText("gemini_input", text))
+            if (clearFirst) {
+                val selectAll = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, target.text?.length ?: 0)
+                }
+                target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selectAll)
+            }
+            val pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            if (prevClip != null) cm.setPrimaryClip(prevClip)
+            if (pasted) return true
+        } catch (_: Exception) {}
+        return false
+    }
+
+    private fun performUnicodeInput(
+        text: String,
+        clearFirst: Boolean,
+        submit: Boolean,
+        fallbackX: Float,
+        fallbackY: Float
+    ): Boolean {
         val root = rootInActiveWindow ?: return false
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root)
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: findFirstEditable(root)
+            ?: findNodeAtPoint(root, fallbackX.toInt(), fallbackY.toInt())
         if (focused == null) {
             root.recycle()
             return false
         }
-        val finalText = if (clearFirst) text else (focused.text?.toString().orEmpty() + text)
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, finalText)
-        }
-        var ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-
-        if (!ok) {
-            try {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val prevClip = cm.primaryClip
-                cm.setPrimaryClip(ClipData.newPlainText("gemini_input", text))
-                ok = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-                if (prevClip != null) cm.setPrimaryClip(prevClip)
-            } catch (_: Exception) {}
-        }
-
+        val ok = injectTextIntoNode(focused, text, clearFirst)
         if (submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }
@@ -1033,9 +1083,34 @@ class GeminiAccessibilityService : AccessibilityService() {
         return ok
     }
 
+    private fun findNodeAtPoint(root: AccessibilityNodeInfo, x: Int, y: Int): AccessibilityNodeInfo? {
+        var best: AccessibilityNodeInfo? = null
+        var bestArea = Int.MAX_VALUE
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null || !node.isVisibleToUser) return
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.contains(x, y)) {
+                val area = rect.width() * rect.height()
+                if ((node.isEditable || node.isFocusable || node.isClickable) && area < bestArea) {
+                    bestArea = area
+                    best?.recycle()
+                    best = AccessibilityNodeInfo.obtain(node)
+                }
+                for (i in 0 until node.childCount) {
+                    val c = node.getChild(i)
+                    walk(c)
+                    c?.recycle()
+                }
+            }
+        }
+        walk(root)
+        return best
+    }
+
     private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null) return null
-        if (node.isEditable && node.isVisibleToUser) return AccessibilityNodeInfo.obtain(node)
+        if (node == null || !node.isVisibleToUser) return null
+        if (node.isEditable) return AccessibilityNodeInfo.obtain(node)
         for (i in 0 until node.childCount) {
             val child = node.getChild(i)
             val found = findFirstEditable(child)

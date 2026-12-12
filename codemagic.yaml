@@ -2,17 +2,19 @@ workflows:
   android-debug-apk:
     name: Gemini Phone MCP Debug APK
     max_build_duration: 30
-    instance_type: linux_x2
+    instance_type: mac_mini_m2
     environment:
       java: 17
     scripts:
       - name: Configure Android SDK and licenses
         script: |
-          SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          if [ -n "$SDK_DIR" ]; then
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+          if [ -d "$SDK_DIR" ]; then
             echo "sdk.dir=$SDK_DIR" > local.properties
             if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
               yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+            elif command -v sdkmanager >/dev/null 2>&1; then
+              yes | sdkmanager --licenses >/dev/null 2>&1 || true
             fi
           fi
       - name: Install Gradle 8.7 and build Debug APK

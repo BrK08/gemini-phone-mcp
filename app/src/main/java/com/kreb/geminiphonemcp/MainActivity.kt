@@ -7,18 +7,19 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
-import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.accessibility.AccessibilityManager
-import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -48,14 +49,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusDot: View
     private lateinit var statusText: TextView
     private lateinit var pairingCodeText: TextView
-    private lateinit var pairingHintText: TextView
+    private lateinit var pairingSubText: TextView
+    private lateinit var primaryConnectBtn: TextView
+    private lateinit var modeDescText: TextView
+    private lateinit var protectedCountBadge: TextView
+
     private lateinit var accessibilityStatusBadge: TextView
     private lateinit var overlayStatusBadge: TextView
     private lateinit var batteryStatusBadge: TextView
-    private lateinit var toggleConnectBtn: TextView
-    private lateinit var apiKeyStatusText: TextView
 
-    private val modeCards = mutableMapOf<PermissionMode, LinearLayout>()
+    private val segmentViews = mutableMapOf<PermissionMode, TextView>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,18 +73,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        setContentView(buildDashboardUi())
+        setContentView(buildMinimalistUi())
 
         GeminiAccessibilityService.onStatusListener = { state ->
-            runOnUiThread { updateConnectionBadge(state) }
+            runOnUiThread { updateConnectionStateUi(state) }
         }
     }
 
     override fun onResume() {
         super.onResume()
         refreshPermissionsUi()
-        refreshApiKeyBadge()
-        updateConnectionBadge(GeminiAccessibilityService.connectionState)
+        refreshProtectedCount()
+        updateConnectionStateUi(GeminiAccessibilityService.connectionState)
     }
 
     override fun onDestroy() {
@@ -90,193 +93,237 @@ class MainActivity : AppCompatActivity() {
         uiScope.cancel()
     }
 
-    private fun buildDashboardUi(): View {
+    private fun buildMinimalistUi(): View {
         val scroll = ScrollView(this).apply {
-            setBackgroundColor(ContextCompat.getColor(context, R.color.bg_dark))
+            setBackgroundColor(Color.parseColor("#0B0B0D"))
             isVerticalScrollBarEnabled = false
         }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(22), dp(18), dp(36))
+            setPadding(dp(20), dp(24), dp(20), dp(40))
         }
         scroll.addView(root)
 
-        val headerRow = LinearLayout(this).apply {
+        val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(18) }
+            ).apply { bottomMargin = dp(24) }
         }
 
-        val logoWrap = LinearLayout(this).apply {
-            gravity = Gravity.CENTER
-            background = ContextCompat.getDrawable(context, R.drawable.bg_card)
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(12) }
-            addView(ImageView(context).apply {
-                setImageResource(R.drawable.ic_gemini_sparkle)
-                layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
-            })
-        }
-        headerRow.addView(logoWrap)
+        topBar.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_gemini_sparkle)
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(12) }
+        })
 
-        val titleCol = LinearLayout(this).apply {
+        val brandCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             addView(TextView(context).apply {
                 text = "Gemini Phone MCP"
-                setTextColor(Color.parseColor("#F8FAFC"))
-                textSize = 20f
-                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#F4F4F5"))
+                textSize = 19f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                letterSpacing = -0.02f
             })
             addView(TextView(context).apply {
-                text = "v1.1 · ${config.deviceName}"
-                setTextColor(Color.parseColor("#94A3B8"))
-                textSize = 12.5f
+                text = "${config.deviceName} · v1.2"
+                setTextColor(Color.parseColor("#71717A"))
+                textSize = 12f
             })
         }
-        headerRow.addView(titleCol)
+        topBar.addView(brandCol)
 
         val statusPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = ContextCompat.getDrawable(context, R.drawable.bg_btn_outline)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = ContextCompat.getDrawable(context, R.drawable.bg_status_pill)
+            setPadding(dp(11), dp(6), dp(12), dp(6))
         }
         statusDot = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(6) }
-            setBackgroundColor(Color.parseColor("#64748B"))
+            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply { marginEnd = dp(6) }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#52525B"))
+            }
         }
         statusText = TextView(this).apply {
             text = "Kapalı"
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(Color.parseColor("#D4D4D8"))
             textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
         statusPill.addView(statusDot)
         statusPill.addView(statusText)
-        headerRow.addView(statusPill)
-        root.addView(headerRow)
+        topBar.addView(statusPill)
+        root.addView(topBar)
 
-        val pairCard = makeCard()
-        pairCard.addView(makeSectionHeader(R.drawable.ic_link, "Gemini Bağlantısı & Eşleştirme", "#60A5FA"))
+        val heroSurface = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ContextCompat.getDrawable(context, R.drawable.bg_surface_group)
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(22) }
+        }
 
         val codeBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            background = ContextCompat.getDrawable(context, R.drawable.bg_code_box)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = rippleBackground(R.drawable.bg_code_surface)
+            setPadding(dp(16), dp(16), dp(16), dp(14))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(10); bottomMargin = dp(12) }
+            ).apply { bottomMargin = dp(12) }
+            setOnClickListener {
+                val cur = pairingCodeText.text.toString()
+                if (!cur.contains("-") || cur.startsWith("-")) {
+                    generatePairingCode()
+                } else {
+                    copyText(cur, "Eşleştirme kodu kopyalandı")
+                }
+            }
         }
         pairingCodeText = TextView(this).apply {
             text = "---- ----"
-            setTextColor(Color.parseColor("#F8FAFC"))
-            textSize = 26f
-            letterSpacing = 0.16f
+            setTextColor(Color.parseColor("#F4F4F5"))
+            textSize = 27f
+            letterSpacing = 0.18f
             typeface = Typeface.MONOSPACE
             gravity = Gravity.CENTER
         }
-        pairingHintText = TextView(this).apply {
-            text = "Gemini '+ Custom' eklerken bu 8 haneli kodu girin (10 dk geçerli)."
-            setTextColor(Color.parseColor("#94A3B8"))
+        pairingSubText = TextView(this).apply {
+            text = "Yeni eşleştirme kodu için dokunun · 10 dk geçerli"
+            setTextColor(Color.parseColor("#71717A"))
             textSize = 11.5f
             gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, 0)
+            setPadding(0, dp(5), 0, 0)
         }
         codeBox.addView(pairingCodeText)
-        codeBox.addView(pairingHintText)
-        pairCard.addView(codeBox)
+        codeBox.addView(pairingSubText)
+        heroSurface.addView(codeBox)
 
-        val pairButtons = LinearLayout(this).apply {
+        val heroActions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(8) }
+            gravity = Gravity.CENTER_VERTICAL
         }
-        pairButtons.addView(makeIconButton("Kod Oluştur", R.drawable.ic_refresh, R.drawable.bg_btn_primary, true) {
+
+        primaryConnectBtn = TextView(this).apply {
+            text = "Bağlan"
+            setTextColor(Color.parseColor("#09090B"))
+            textSize = 13.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = rippleBackground(R.drawable.bg_btn_mono_primary)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f).apply {
+                marginEnd = dp(8)
+            }
+            setOnClickListener {
+                val svc = GeminiAccessibilityService.instance
+                if (svc == null) {
+                    toast("Önce Erişilebilirlik iznini açın.")
+                    openAccessibilitySettings()
+                } else if (GeminiAccessibilityService.connectionState == "connected" ||
+                    GeminiAccessibilityService.connectionState == "connecting"
+                ) {
+                    svc.stopRelay()
+                } else {
+                    svc.startRelay()
+                }
+            }
+        }
+        heroActions.addView(primaryConnectBtn)
+
+        heroActions.addView(makeTonalButton("Yeni Kod", 1f) {
             generatePairingCode()
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
         })
-        pairButtons.addView(makeIconButton("MCP URL Kopyala", R.drawable.ic_copy, R.drawable.bg_btn_outline, false) {
-            copyText("${config.relayUrl}/mcp", "MCP URL kopyalandı")
-        })
-        pairCard.addView(pairButtons)
 
-        val controlRow = LinearLayout(this).apply {
+        heroActions.addView(makeTonalButton("URL", 0.65f) {
+            copyText("${config.relayUrl}/mcp", "MCP URL panoya kopyalandı")
+        })
+
+        heroSurface.addView(heroActions)
+        root.addView(heroSurface)
+
+        root.addView(makeSectionLabel("İZİN MODU"))
+
+        val segWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ContextCompat.getDrawable(context, R.drawable.bg_surface_group)
+            setPadding(dp(12), dp(12), dp(12), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(22) }
+        }
+
+        val segTrack = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            background = ContextCompat.getDrawable(context, R.drawable.bg_seg_track)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
         }
-        val connectWrap = makeIconButton("Bağlan / Durdur", R.drawable.ic_gemini_sparkle, R.drawable.bg_btn_outline, false) {
-            val svc = GeminiAccessibilityService.instance
-            if (svc == null) {
-                toast("Önce Erişilebilirlik iznini açın.")
-                openAccessibilitySettings()
-            } else if (GeminiAccessibilityService.connectionState == "connected" ||
-                GeminiAccessibilityService.connectionState == "connecting"
-            ) {
-                svc.stopRelay()
-            } else {
-                svc.startRelay()
+
+        for (mode in PermissionMode.entries) {
+            val seg = TextView(this).apply {
+                text = mode.shortTr
+                textSize = 13f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(10), dp(8), dp(10))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    config.permissionMode = mode
+                    refreshModeSegments()
+                }
             }
-        }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+            segmentViews[mode] = seg
+            segTrack.addView(seg)
         }
-        toggleConnectBtn = connectWrap.getChildAt(1) as TextView
-        controlRow.addView(connectWrap)
+        segWrap.addView(segTrack)
 
-        controlRow.addView(makeIconButton("Oturumları Sıfırla", R.drawable.ic_lock, R.drawable.bg_btn_outline, false) {
-            revokeAllSessions()
-        })
-        pairCard.addView(controlRow)
-        root.addView(pairCard)
-
-        val bubbleCard = makeCard()
-        bubbleCard.addView(makeSectionHeader(R.drawable.ic_chat, "Yüzen Sohbet Balonu (Gemini'yi Açmadan)", "#818CF8"))
-
-        bubbleCard.addView(
-            makeSwitchRow(
-                "Yüzen Sohbet Balonunu Göster",
-                "Herhangi bir uygulamanın üstünde duran Gemini balonu ile çıkmadan komut gönder.",
-                config.chatBubbleEnabled
-            ) { checked ->
-                config.chatBubbleEnabled = checked
-                GeminiAccessibilityService.instance?.refreshChatBubbleState()
-                toast(if (checked) "Yüzen sohbet balonu açıldı" else "Yüzen sohbet balonu gizlendi")
-            }
-        )
-
-        bubbleCard.addView(
-            makeSwitchRow(
-                "Uygulamaları Ekrandan Tıklayarak Aç",
-                "Uygulama açarken ana ekranda simgeyi bulursa imleci üstüne götürüp dokunur.",
-                config.visualAppTapEnabled
-            ) { checked ->
-                config.visualAppTapEnabled = checked
-                toast(if (checked) "Görsel simge tıklama açık" else "Doğrudan hızlı açılış aktif")
-            }
-        )
-
-        apiKeyStatusText = TextView(this).apply {
+        modeDescText = TextView(this).apply {
+            setTextColor(Color.parseColor("#A1A1AA"))
             textSize = 12f
-            setPadding(0, dp(4), 0, dp(10))
+            setPadding(dp(4), dp(10), dp(4), 0)
         }
-        bubbleCard.addView(apiKeyStatusText)
+        segWrap.addView(modeDescText)
+        refreshModeSegments()
+        root.addView(segWrap)
 
-        val bubbleBtnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        bubbleBtnRow.addView(makeIconButton("API Key Ayarla", R.drawable.ic_lock, R.drawable.bg_btn_outline, false) {
-            showApiKeyDialog()
-        }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        root.addView(makeSectionLabel("KONTROL & DENEYİM"))
+
+        val expGroup = makeGroupedSurface()
+        expGroup.addView(makeSwitchRow(
+            "Hızlı Gemini Barı",
+            "API anahtarsız · Resmi Gemini'ye alttan komut gönderir",
+            config.chatBubbleEnabled
+        ) { checked ->
+            config.chatBubbleEnabled = checked
+            GeminiAccessibilityService.instance?.refreshChatBubbleState()
+            toast(if (checked) "Hızlı Gemini barı açıldı" else "Hızlı Gemini barı kapatıldı")
         })
-        bubbleBtnRow.addView(makeIconButton("Balonu Aç", R.drawable.ic_chat, R.drawable.bg_btn_primary, true) {
+        expGroup.addView(makeDivider())
+        expGroup.addView(makeSwitchRow(
+            "Simgeye Tıklayarak Aç",
+            "Uygulamaları ana ekranda bulup imleçle dokunarak açar",
+            config.visualAppTapEnabled
+        ) { checked ->
+            config.visualAppTapEnabled = checked
+        })
+        expGroup.addView(makeDivider())
+        expGroup.addView(makeActionRow(
+            "Hızlı Barı Şimdi Aç",
+            "Ekranın altında Gemini'a sorun çubuğunu göster",
+            null
+        ) {
             val svc = GeminiAccessibilityService.instance
             if (svc == null) {
                 toast("Önce Erişilebilirlik iznini açın.")
@@ -286,46 +333,18 @@ class MainActivity : AppCompatActivity() {
                 openOverlaySettings()
             } else {
                 config.chatBubbleEnabled = true
-                svc.openFloatingChat()
+                svc.openQuickGeminiBar()
             }
         })
-        bubbleCard.addView(bubbleBtnRow)
-        root.addView(bubbleCard)
-
-        val modeCard = makeCard()
-        modeCard.addView(makeSectionHeader(R.drawable.ic_shield_lock, "İzin Modu", "#A855F7"))
-        modeCard.addView(makeModeRow(PermissionMode.FULL_AUTO, R.drawable.ic_bolt))
-        modeCard.addView(makeModeRow(PermissionMode.SEMI_AUTO, R.drawable.ic_tune))
-        modeCard.addView(makeModeRow(PermissionMode.RESTRICTIVE, R.drawable.ic_lock))
-        refreshModeSelection()
-        root.addView(modeCard)
-
-        val shieldCard = makeCard()
-        shieldCard.addView(makeSectionHeader(R.drawable.ic_eye_off, "Gizlilik Kalkanı & Banka Koruması", "#38BDF8"))
-
-        shieldCard.addView(
-            makeSwitchRow(
-                "Şifreler ve Önemli Bilgileri Göremesin",
-                "Şifre alanları, kart no, IBAN, TCKN, CVV ve SMS OTP kodları telefonunuzdan çıkmadan maskelenir.",
-                config.privacyShieldEnabled
-            ) { checked ->
-                config.privacyShieldEnabled = checked
-                toast(if (checked) "Gizlilik kalkanı aktif" else "Gizlilik kalkanı kapatıldı")
-            }
-        )
-
-        val shieldButtons = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        shieldButtons.addView(makeIconButton("Korumalı Uygulamalar", R.drawable.ic_apps, R.drawable.bg_btn_outline, false) {
-            showProtectedAppsDialog()
-        }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
-        })
-        shieldButtons.addView(makeIconButton("İmleci Test Et", R.drawable.ic_gemini_sparkle, R.drawable.bg_btn_primary, true) {
+        expGroup.addView(makeDivider())
+        expGroup.addView(makeActionRow(
+            "İmleç Animasyonlarını Test Et",
+            "Tarama, düşünme, kaydırma, uzun basma ve onay demosu",
+            null
+        ) {
             val svc = GeminiAccessibilityService.instance
             if (svc == null) {
-                toast("İmleç demosu için Erişilebilirlik iznini açın.")
+                toast("Önce Erişilebilirlik iznini açın.")
                 openAccessibilitySettings()
             } else if (!Settings.canDrawOverlays(this)) {
                 toast("Üstte gösterme iznini açın.")
@@ -334,43 +353,113 @@ class MainActivity : AppCompatActivity() {
                 svc.runVisualDemo()
             }
         })
-        shieldCard.addView(shieldButtons)
-        root.addView(shieldCard)
+        root.addView(expGroup)
 
-        val permCard = makeCard()
-        permCard.addView(makeSectionHeader(R.drawable.ic_settings, "Cihaz İzinleri (Tüm Telefonlar)", "#22C55E"))
+        root.addView(makeSectionLabel("GÜVENLİK & GİZLİLİK"))
 
-        accessibilityStatusBadge = TextView(this)
-        overlayStatusBadge = TextView(this)
-        batteryStatusBadge = TextView(this)
+        val secGroup = makeGroupedSurface()
+        secGroup.addView(makeSwitchRow(
+            "Gizlilik Kalkanı",
+            "Şifre, kart no, IBAN, TCKN ve OTP kodlarını cihazda maskeler",
+            config.privacyShieldEnabled
+        ) { checked ->
+            config.privacyShieldEnabled = checked
+        })
+        secGroup.addView(makeDivider())
+        protectedCountBadge = TextView(this).apply {
+            setTextColor(Color.parseColor("#71717A"))
+            textSize = 12f
+        }
+        secGroup.addView(makeActionRow(
+            "Korumalı Uygulamalar",
+            "Bankacılık ve finans uygulamalarında imleç üstü onay",
+            protectedCountBadge
+        ) {
+            showProtectedAppsDialog()
+        })
+        secGroup.addView(makeDivider())
+        secGroup.addView(makeDestructiveRow("Tüm Oturumları Sıfırla") {
+            revokeAllSessions()
+        })
+        root.addView(secGroup)
 
-        permCard.addView(makeChecklistRow(
+        root.addView(makeSectionLabel("CİHAZ İZİNLERİ"))
+
+        val permGroup = makeGroupedSurface()
+        accessibilityStatusBadge = makeStatusBadge()
+        overlayStatusBadge = makeStatusBadge()
+        batteryStatusBadge = makeStatusBadge()
+
+        permGroup.addView(makeActionRow(
             "Erişilebilirlik Servisi",
-            "Ekran okuma ve tıklama için zorunlu",
+            "Ekran okuma ve imleç tıklamaları için gerekli",
             accessibilityStatusBadge
         ) { openAccessibilitySettings() })
-
-        permCard.addView(makeChecklistRow(
-            "Diğer Uygulamaların Üstünde Göster",
-            "Gemini imleci, balon ve onay kartı için zorunlu",
+        permGroup.addView(makeDivider())
+        permGroup.addView(makeActionRow(
+            "Üstte Gösterme",
+            "İmleç, hızlı bar ve onay kartı için gerekli",
             overlayStatusBadge
         ) { openOverlaySettings() })
-
-        permCard.addView(makeChecklistRow(
-            "Pil Optimizasyonunu Kapat",
-            "Xiaomi / Samsung arka planda kapatmasın",
+        permGroup.addView(makeDivider())
+        permGroup.addView(makeActionRow(
+            "Pil Kısıtlaması",
+            "Arka planda bağlantının kopmaması için önerilir",
             batteryStatusBadge
         ) { requestBatteryIgnore() })
+        root.addView(permGroup)
 
-        permCard.addView(TextView(this).apply {
-            text = "Android 13+ / Xiaomi (MIUI/HyperOS) Notu: Erişilebilirlik ayarı gri görünürse Uygulama Bilgileri > Sağ üst 3 nokta > 'Kısıtlı ayarlara izin ver' seçeneğini açın."
-            setTextColor(Color.parseColor("#94A3B8"))
+        root.addView(TextView(this).apply {
+            text = "Android 13+ / Xiaomi cihazlarda Erişilebilirlik anahtarı kapalı görünürse: Uygulama Bilgileri → Sağ üst 3 nokta → Kısıtlı ayarlara izin ver."
+            setTextColor(Color.parseColor("#52525B"))
             textSize = 11.5f
-            setPadding(0, dp(10), 0, 0)
+            setPadding(dp(4), 0, dp(4), dp(8))
         })
-        root.addView(permCard)
 
         return scroll
+    }
+
+    private fun makeSectionLabel(text: String): TextView = TextView(this).apply {
+        this.text = text
+        setTextColor(Color.parseColor("#71717A"))
+        textSize = 11f
+        letterSpacing = 0.09f
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        setPadding(dp(4), 0, dp(4), dp(8))
+    }
+
+    private fun makeGroupedSurface(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = ContextCompat.getDrawable(context, R.drawable.bg_surface_group)
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(22) }
+    }
+
+    private fun makeDivider(): View = View(this).apply {
+        setBackgroundColor(Color.parseColor("#202026"))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            1
+        ).apply {
+            marginStart = dp(16)
+            marginEnd = dp(16)
+        }
+    }
+
+    private fun makeTonalButton(label: String, weight: Float, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(Color.parseColor("#E4E4E7"))
+            textSize = 13f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            background = rippleBackground(R.drawable.bg_btn_tonal)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight)
+            setOnClickListener { onClick() }
+        }
     }
 
     private fun makeSwitchRow(
@@ -379,222 +468,127 @@ class MainActivity : AppCompatActivity() {
         initial: Boolean,
         onToggle: (Boolean) -> Unit
     ): LinearLayout {
-        val switchRow = LinearLayout(this).apply {
+        val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, dp(8))
+            setPadding(dp(16), dp(14), dp(14), dp(14))
         }
-        val switchLabels = LinearLayout(this).apply {
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(12)
+            }
+            addView(TextView(context).apply {
+                text = title
+                setTextColor(Color.parseColor("#F4F4F5"))
+                textSize = 14f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            })
+            addView(TextView(context).apply {
+                text = subtitle
+                setTextColor(Color.parseColor("#71717A"))
+                textSize = 12f
+                setPadding(0, dp(2), 0, 0)
+            })
+        }
+        val sw = SwitchCompat(this).apply {
+            isChecked = initial
+            thumbTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(Color.parseColor("#09090B"), Color.parseColor("#A1A1AA"))
+            )
+            trackTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(Color.parseColor("#F4F4F5"), Color.parseColor("#27272E"))
+            )
+            setOnCheckedChangeListener { _, checked -> onToggle(checked) }
+        }
+        row.addView(textCol)
+        row.addView(sw)
+        return row
+    }
+
+    private fun makeActionRow(
+        title: String,
+        subtitle: String,
+        trailingView: View?,
+        onClick: () -> Unit
+    ): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(14), dp(14), dp(14))
+            background = RippleDrawable(ColorStateList.valueOf(Color.parseColor("#22FFFFFF")), null, null)
+            setOnClickListener { onClick() }
+        }
+        val textCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(10)
             }
             addView(TextView(context).apply {
                 text = title
-                setTextColor(Color.parseColor("#F1F5F9"))
-                textSize = 13.5f
-                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#F4F4F5"))
+                textSize = 14f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             })
             addView(TextView(context).apply {
                 text = subtitle
-                setTextColor(Color.parseColor("#94A3B8"))
-                textSize = 11.5f
+                setTextColor(Color.parseColor("#71717A"))
+                textSize = 12f
                 setPadding(0, dp(2), 0, 0)
             })
         }
-        val sw = SwitchCompat(this).apply {
-            isChecked = initial
-            setOnCheckedChangeListener { _, checked -> onToggle(checked) }
+        row.addView(textCol)
+        if (trailingView != null) {
+            row.addView(trailingView)
         }
-        switchRow.addView(switchLabels)
-        switchRow.addView(sw)
-        return switchRow
-    }
-
-    private fun showApiKeyDialog() {
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(14), dp(20), dp(6))
-        }
-        val info = TextView(this).apply {
-            text = "Balon içinden Gemini uygulamasını açmadan doğrudan komut çalıştırmak için ücretsiz Google AI Studio API anahtarını (AIza...) gir:"
-            textSize = 12.5f
-            setPadding(0, 0, 0, dp(10))
-        }
-        val input = EditText(this).apply {
-            hint = "AIzaSy..."
-            setText(config.geminiApiKey)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-        }
-        container.addView(info)
-        container.addView(input)
-
-        AlertDialog.Builder(this)
-            .setTitle("Gemini API Anahtarı (AI Studio)")
-            .setView(container)
-            .setPositiveButton("Kaydet") { _, _ ->
-                config.geminiApiKey = input.text?.toString().orEmpty()
-                refreshApiKeyBadge()
-                toast(if (config.geminiApiKey.isNotBlank()) "API anahtarı kaydedildi" else "API anahtarı temizlendi")
-            }
-            .setNeutralButton("AI Studio'yu Aç") { _, _ ->
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
-            }
-            .setNegativeButton("İptal", null)
-            .show()
-    }
-
-    private fun refreshApiKeyBadge() {
-        val key = config.geminiApiKey
-        if (key.isNotBlank()) {
-            val masked = if (key.length > 8) "${key.take(6)}••••${key.takeLast(4)}" else "••••"
-            apiKeyStatusText.text = "Balon İçi Direkt Gemini: Aktif ($masked · ${config.geminiModel})"
-            apiKeyStatusText.setTextColor(Color.parseColor("#4ADE80"))
-        } else {
-            apiKeyStatusText.text = "Balon İçi Direkt Gemini: API anahtarı girilmedi (ücretsiz AI Studio anahtarı ekleyebilirsin)."
-            apiKeyStatusText.setTextColor(Color.parseColor("#FBBF24"))
-        }
-    }
-
-    private fun makeCard(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        background = ContextCompat.getDrawable(context, R.drawable.bg_card)
-        setPadding(dp(16), dp(14), dp(16), dp(14))
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(14) }
-    }
-
-    private fun makeSectionHeader(iconRes: Int, title: String, tintHex: String): LinearLayout {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(ImageView(context).apply {
-                setImageResource(iconRes)
-                setColorFilter(Color.parseColor(tintHex))
-                layoutParams = LinearLayout.LayoutParams(dp(19), dp(19)).apply { marginEnd = dp(8) }
-            })
-            addView(TextView(context).apply {
-                text = title
-                setTextColor(Color.parseColor("#F1F5F9"))
-                textSize = 15f
-                typeface = Typeface.DEFAULT_BOLD
-            })
-        }
-    }
-
-    private fun makeIconButton(
-        text: String,
-        iconRes: Int,
-        bgRes: Int,
-        isPrimary: Boolean,
-        onClick: () -> Unit
-    ): LinearLayout {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            background = ContextCompat.getDrawable(context, bgRes)
-            setPadding(dp(12), dp(11), dp(12), dp(11))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            addView(ImageView(context).apply {
-                setImageResource(iconRes)
-                if (!isPrimary) setColorFilter(Color.parseColor("#CBD5E1"))
-                layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(6) }
-            })
-            addView(TextView(context).apply {
-                this.text = text
-                setTextColor(if (isPrimary) Color.WHITE else Color.parseColor("#E2E8F0"))
-                textSize = 12.5f
-                typeface = Typeface.DEFAULT_BOLD
-                maxLines = 1
-            })
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun makeModeRow(mode: PermissionMode, iconRes: Int): LinearLayout {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(11), dp(12), dp(11))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(9) }
-            addView(ImageView(context).apply {
-                setImageResource(iconRes)
-                setColorFilter(Color.parseColor("#93C5FD"))
-                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(10) }
-            })
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                addView(TextView(context).apply {
-                    text = mode.titleTr
-                    setTextColor(Color.parseColor("#F8FAFC"))
-                    textSize = 13.5f
-                    typeface = Typeface.DEFAULT_BOLD
-                })
-                addView(TextView(context).apply {
-                    text = mode.subtitleTr
-                    setTextColor(Color.parseColor("#94A3B8"))
-                    textSize = 11.5f
-                })
-            })
-            setOnClickListener {
-                config.permissionMode = mode
-                refreshModeSelection()
-                toast("Mod değiştirildi: ${mode.titleTr}")
-            }
-        }
-        modeCards[mode] = row
+        row.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_chevron_right)
+            setColorFilter(Color.parseColor("#52525B"))
+            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginStart = dp(6) }
+        })
         return row
     }
 
-    private fun refreshModeSelection() {
-        val selected = config.permissionMode
-        for ((mode, view) in modeCards) {
-            view.background = ContextCompat.getDrawable(
-                this,
-                if (mode == selected) R.drawable.bg_mode_selected else R.drawable.bg_mode_unselected
-            )
+    private fun makeDestructiveRow(title: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = title
+            setTextColor(Color.parseColor("#F87171"))
+            textSize = 13.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(16), dp(15), dp(16), dp(15))
+            background = RippleDrawable(ColorStateList.valueOf(Color.parseColor("#22F87171")), null, null)
+            setOnClickListener { onClick() }
         }
     }
 
-    private fun makeChecklistRow(
-        title: String,
-        subtitle: String,
-        badge: TextView,
-        onClick: () -> Unit
-    ): LinearLayout {
-        badge.apply {
-            textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+    private fun makeStatusBadge(): TextView = TextView(this).apply {
+        textSize = 12f
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+    }
+
+    private fun rippleBackground(drawableRes: Int): RippleDrawable {
+        val base = ContextCompat.getDrawable(this, drawableRes)
+        return RippleDrawable(ColorStateList.valueOf(Color.parseColor("#33FFFFFF")), base, null)
+    }
+
+    private fun refreshModeSegments() {
+        val selected = config.permissionMode
+        for ((mode, tv) in segmentViews) {
+            if (mode == selected) {
+                tv.background = ContextCompat.getDrawable(this, R.drawable.bg_seg_active)
+                tv.setTextColor(Color.parseColor("#09090B"))
+            } else {
+                tv.background = null
+                tv.setTextColor(Color.parseColor("#A1A1AA"))
+            }
         }
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, dp(6))
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                addView(TextView(context).apply {
-                    text = title
-                    setTextColor(Color.parseColor("#F1F5F9"))
-                    textSize = 13.5f
-                    typeface = Typeface.DEFAULT_BOLD
-                })
-                addView(TextView(context).apply {
-                    text = subtitle
-                    setTextColor(Color.parseColor("#94A3B8"))
-                    textSize = 11.5f
-                })
-            })
-            addView(badge)
-            setOnClickListener { onClick() }
-        }
+        modeDescText.text = "${selected.titleTr}: ${selected.subtitleTr}"
+    }
+
+    private fun refreshProtectedCount() {
+        protectedCountBadge.text = "${config.getProtectedPackages().size} uygulama"
     }
 
     private fun generatePairingCode() {
@@ -603,25 +597,33 @@ class MainActivity : AppCompatActivity() {
             val res = httpHelper.createPairingCode()
             if (res.ok) {
                 pairingCodeText.text = res.code
-                pairingHintText.text = "Kod hazır! Gemini '+ Custom' ekranında bu kodu girin (10 dk geçerli)."
+                pairingSubText.text = "Panoya kopyalandı · Gemini '+ Custom' ekranına girin"
                 copyText(res.code, "Eşleştirme kodu panoya kopyalandı")
                 GeminiAccessibilityService.instance?.startRelay()
             } else {
                 pairingCodeText.text = "HATA"
-                pairingHintText.text = res.error
+                pairingSubText.text = res.error
             }
         }
     }
 
     private fun revokeAllSessions() {
-        uiScope.launch {
-            httpHelper.revokeAllSessions()
-            config.rotateDeviceSecret()
-            config.clearTempAllows()
-            GeminiAccessibilityService.instance?.stopRelay()
-            pairingCodeText.text = "---- ----"
-            toast("Tüm Gemini oturumları iptal edildi. Yeni kod oluşturun.")
-        }
+        AlertDialog.Builder(this)
+            .setTitle("Oturumları Sıfırla")
+            .setMessage("Bağlı tüm Gemini MCP oturumları iptal edilecek ve cihaz anahtarı yenilenecek. Devam edilsin mi?")
+            .setPositiveButton("Sıfırla") { _, _ ->
+                uiScope.launch {
+                    httpHelper.revokeAllSessions()
+                    config.rotateDeviceSecret()
+                    config.clearTempAllows()
+                    GeminiAccessibilityService.instance?.stopRelay()
+                    pairingCodeText.text = "---- ----"
+                    pairingSubText.text = "Tüm oturumlar iptal edildi · Yeni kod oluşturun"
+                    toast("Oturumlar sıfırlandı")
+                }
+            }
+            .setNegativeButton("Vazgeç", null)
+            .show()
     }
 
     private fun showProtectedAppsDialog() {
@@ -640,6 +642,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Korumalı Uygulamalar")
             .setMultiChoiceItems(names, checked) { _, which, isChecked ->
                 config.setPackageProtected(apps[which].first, isChecked)
+                refreshProtectedCount()
             }
             .setPositiveButton("Tamam", null)
             .show()
@@ -647,35 +650,36 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshPermissionsUi() {
         val accOn = isAccessibilityEnabled()
-        accessibilityStatusBadge.text = if (accOn) "Açık" else "Aç"
-        accessibilityStatusBadge.setTextColor(Color.parseColor(if (accOn) "#4ADE80" else "#FBBF24"))
+        accessibilityStatusBadge.text = if (accOn) "Açık" else "Ayarla"
+        accessibilityStatusBadge.setTextColor(Color.parseColor(if (accOn) "#34D399" else "#FBBF24"))
 
         val ovOn = Settings.canDrawOverlays(this)
-        overlayStatusBadge.text = if (ovOn) "Açık" else "Aç"
-        overlayStatusBadge.setTextColor(Color.parseColor(if (ovOn) "#4ADE80" else "#FBBF24"))
+        overlayStatusBadge.text = if (ovOn) "Açık" else "Ayarla"
+        overlayStatusBadge.setTextColor(Color.parseColor(if (ovOn) "#34D399" else "#FBBF24"))
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val batOk = pm.isIgnoringBatteryOptimizations(packageName)
         batteryStatusBadge.text = if (batOk) "Muaf" else "Ayarla"
-        batteryStatusBadge.setTextColor(Color.parseColor(if (batOk) "#4ADE80" else "#94A3B8"))
+        batteryStatusBadge.setTextColor(Color.parseColor(if (batOk) "#34D399" else "#A1A1AA"))
     }
 
-    private fun updateConnectionBadge(state: String) {
+    private fun updateConnectionStateUi(state: String) {
+        val dot = statusDot.background as? GradientDrawable
         when (state) {
             "connected" -> {
-                statusDot.setBackgroundColor(Color.parseColor("#22C55E"))
+                dot?.setColor(Color.parseColor("#34D399"))
                 statusText.text = "Bağlı"
-                toggleConnectBtn.text = "Bağlantıyı Kes"
+                primaryConnectBtn.text = "Bağlantıyı Kes"
             }
             "connecting", "reconnecting" -> {
-                statusDot.setBackgroundColor(Color.parseColor("#F59E0B"))
+                dot?.setColor(Color.parseColor("#FBBF24"))
                 statusText.text = "Bağlanıyor"
-                toggleConnectBtn.text = "Durdur"
+                primaryConnectBtn.text = "Durdur"
             }
             else -> {
-                statusDot.setBackgroundColor(Color.parseColor("#64748B"))
+                dot?.setColor(Color.parseColor("#52525B"))
                 statusText.text = "Kapalı"
-                toggleConnectBtn.text = "Bağlan"
+                primaryConnectBtn.text = "Bağlan"
             }
         }
     }

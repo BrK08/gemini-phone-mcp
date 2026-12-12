@@ -6,19 +6,22 @@ import android.os.Build
 import java.security.SecureRandom
 import java.util.UUID
 
-enum class PermissionMode(val wireName: String, val titleTr: String, val subtitleTr: String) {
+enum class PermissionMode(val wireName: String, val shortTr: String, val titleTr: String, val subtitleTr: String) {
     FULL_AUTO(
         "full_auto",
+        "Tam",
         "Tam Otomatik",
-        "Normal işlemleri direkt yapar; bankacılık ve sistem ayarlarında yine imleç üstü onay ister."
+        "Normal işlemleri direkt uygular; bankacılık ve sistem ayarlarında yine imleç üstü onay ister."
     ),
     SEMI_AUTO(
         "semi_auto",
+        "Yarı",
         "Yarı Otomatik",
         "Gezinme ve normal tıklamalar serbest; yazı yazma, gönder/sil ve bankacılıkta onay ister."
     ),
     RESTRICTIVE(
         "restrictive",
+        "Sıkı",
         "Kısıtlayıcı",
         "Her tıklama, kaydırma, yazı ve uygulama açılışında onay ister; bankacılık ekstra korumalıdır."
     );
@@ -35,7 +38,6 @@ class SecurityConfig(context: Context) {
 
     companion object {
         const val DEFAULT_RELAY_URL = "https://gemini-phone-mcp.growacc-market.workers.dev"
-        const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
         val DEFAULT_PROTECTED_PACKAGES: Set<String> = setOf(
             "com.ziraat.ziraatmobil",
@@ -156,14 +158,9 @@ class SecurityConfig(context: Context) {
         get() = prefs.getBoolean("visual_app_tap_enabled", true)
         set(value) = prefs.edit().putBoolean("visual_app_tap_enabled", value).apply()
 
-    var geminiApiKey: String
-        get() = prefs.getString("gemini_api_key", "")?.trim().orEmpty()
-        set(value) = prefs.edit().putString("gemini_api_key", value.trim()).apply()
-
-    var geminiModel: String
-        get() = prefs.getString("gemini_model", DEFAULT_GEMINI_MODEL)?.trim().takeIf { !it.isNullOrBlank() }
-            ?: DEFAULT_GEMINI_MODEL
-        set(value) = prefs.edit().putString("gemini_model", value.trim().ifBlank { DEFAULT_GEMINI_MODEL }).apply()
+    var autoMcpTagEnabled: Boolean
+        get() = prefs.getBoolean("auto_mcp_tag_enabled", false)
+        set(value) = prefs.edit().putBoolean("auto_mcp_tag_enabled", value).apply()
 
     fun getProtectedPackages(): MutableSet<String> {
         val custom = prefs.getStringSet("custom_protected_pkgs", emptySet()) ?: emptySet()

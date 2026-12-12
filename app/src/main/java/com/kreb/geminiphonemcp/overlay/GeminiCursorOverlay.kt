@@ -43,6 +43,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.kreb.geminiphonemcp.R
+import com.kreb.geminiphonemcp.security.AppLanguage
 import kotlinx.coroutines.CompletableDeferred
 import kotlin.math.PI
 import kotlin.math.abs
@@ -104,11 +105,15 @@ class GeminiCursorOverlay(
 
     private val idleHideTimeoutMs = 15000L
 
+    var language: AppLanguage = AppLanguage.TR
     var onSendToOfficialGemini: ((prompt: String, prependMcp: Boolean) -> Unit)? = null
     var onLaunchNativeGeminiVoice: (() -> Unit)? = null
     var onRunQuickDemo: (() -> Unit)? = null
     var onToggleMcpPrefix: ((Boolean) -> Unit)? = null
     var isMcpPrefixEnabled: (() -> Boolean)? = null
+
+    private fun tr(trText: String, enText: String): String =
+        if (language == AppLanguage.EN) enText else trText
 
     private var screenWidth = 1080
     private var screenHeight = 2400
@@ -237,7 +242,7 @@ class GeminiCursorOverlay(
                 ensureCursorAttachedOnMain()
                 showKillSwitch()
             }
-            cursorView?.setStatusAndMode("Düşünüyor...", CursorAnimMode.THINKING)
+            cursorView?.setStatusAndMode(tr("Düşünüyor...", "Thinking..."), CursorAnimMode.THINKING)
             armIdleAutoHide()
         }
     }
@@ -251,7 +256,7 @@ class GeminiCursorOverlay(
                 showKillSwitch()
             }
             val clean = summaryText.trim().replace(Regex("\\s+"), " ").take(105)
-            cursorView?.playCompletionCheckAndSummary(clean.ifBlank { "Görev tamamlandı." })
+            cursorView?.playCompletionCheckAndSummary(clean.ifBlank { tr("Görev tamamlandı.", "Task completed.") })
 
             val autoHide = Runnable {
                 hideCursorAndKillSwitch()
@@ -585,24 +590,30 @@ class GeminiCursorOverlay(
                 }
             }
 
-            chipsRow.addView(makeQuickChip("Ekranı incele") {
+            chipsRow.addView(makeQuickChip(tr("Ekranı incele", "Read screen")) {
                 val mcp = isMcpPrefixEnabled?.invoke() ?: true
                 closeQuickBar()
-                onSendToOfficialGemini?.invoke("Şu anki ekranımı oku ve ne gördüğünü özetle.", mcp)
+                onSendToOfficialGemini?.invoke(
+                    tr("Şu anki ekranımı oku ve ne gördüğünü özetle.", "Read my current screen and summarize what you see."),
+                    mcp
+                )
             })
 
-            chipsRow.addView(makeQuickChip("Spotify'ı aç") {
+            chipsRow.addView(makeQuickChip(tr("Spotify'ı aç", "Open Spotify")) {
                 val mcp = isMcpPrefixEnabled?.invoke() ?: true
                 closeQuickBar()
-                onSendToOfficialGemini?.invoke("Spotify'ı aç ve beğenilen şarkılarımdan ilk 10 tanesini söyle.", mcp)
+                onSendToOfficialGemini?.invoke(
+                    tr("Spotify'ı aç ve beğenilen şarkılarımdan ilk 10 tanesini söyle.", "Open Spotify and list the first 10 songs from my Liked Songs."),
+                    mcp
+                )
             })
 
             var mcpOn = isMcpPrefixEnabled?.invoke() ?: true
             lateinit var mcpChip: TextView
-            mcpChip = makeQuickChip(if (mcpOn) "@MCP Açık" else "@MCP", mcpOn) {
+            mcpChip = makeQuickChip(if (mcpOn) "@MCP On" else "@MCP", mcpOn) {
                 mcpOn = !mcpOn
                 onToggleMcpPrefix?.invoke(mcpOn)
-                mcpChip.text = if (mcpOn) "@MCP Açık" else "@MCP"
+                mcpChip.text = if (mcpOn) "@MCP On" else "@MCP"
                 mcpChip.setTextColor(if (mcpOn) Color.parseColor("#BFDBFE") else Color.parseColor("#A1A1AA"))
                 mcpChip.background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
@@ -636,7 +647,7 @@ class GeminiCursorOverlay(
             dock.addView(plusBtn)
 
             input = EditText(context).apply {
-                hint = "Gemini'a sorun"
+                hint = tr("Gemini'a sorun", "Ask Gemini")
                 setHintTextColor(Color.parseColor("#9CA3AF"))
                 setTextColor(Color.parseColor("#F4F4F5"))
                 textSize = 15.5f
@@ -726,7 +737,7 @@ class GeminiCursorOverlay(
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(4) }
                 addView(TextView(context).apply {
-                    text = "Kapat"
+                    text = tr("Kapat", "Close")
                     setTextColor(Color.parseColor("#A1A1AA"))
                     textSize = 11.5f
                     setPadding(dp(16), dp(2), dp(16), dp(2))
@@ -901,7 +912,13 @@ class GeminiCursorOverlay(
             refreshScreenMetrics()
             ensureCursorAttachedOnMain()
             showKillSwitch()
-            cursorView?.animateMoveTo(targetX, targetY, "Onay bekleniyor", CursorAnimMode.WARNING, null)
+            cursorView?.animateMoveTo(
+                targetX,
+                targetY,
+                tr("Onay bekleniyor", "Awaiting approval"),
+                CursorAnimMode.WARNING,
+                null
+            )
             dismissApproval(ApprovalDecision.DENY)
             currentDeferred = deferred
 
@@ -996,11 +1013,30 @@ class GeminiCursorOverlay(
                 }
             }
 
-            btnRow.addView(makeActionButton("İzin Ver", R.drawable.ic_check, R.drawable.bg_btn_allow, ApprovalDecision.ALLOW_ONCE))
+            btnRow.addView(
+                makeActionButton(
+                    tr("İzin Ver", "Allow"),
+                    R.drawable.ic_check,
+                    R.drawable.bg_btn_allow,
+                    ApprovalDecision.ALLOW_ONCE
+                )
+            )
             if (allowTempOption) {
-                btnRow.addView(makeActionButton("5 dk", R.drawable.ic_clock, R.drawable.bg_btn_temp, ApprovalDecision.ALLOW_5_MIN))
+                btnRow.addView(
+                    makeActionButton(
+                        tr("5 dk", "5m"),
+                        R.drawable.ic_clock,
+                        R.drawable.bg_btn_temp,
+                        ApprovalDecision.ALLOW_5_MIN
+                    )
+                )
             }
-            val denyBtn = makeActionButton("Reddet", R.drawable.ic_close, R.drawable.bg_btn_deny, ApprovalDecision.DENY)
+            val denyBtn = makeActionButton(
+                tr("Reddet", "Deny"),
+                R.drawable.ic_close,
+                R.drawable.bg_btn_deny,
+                ApprovalDecision.DENY
+            )
             (denyBtn.layoutParams as LinearLayout.LayoutParams).marginEnd = 0
             btnRow.addView(denyBtn)
             container.addView(btnRow)
@@ -1066,7 +1102,7 @@ class GeminiCursorOverlay(
         if (def != null && !def.isCompleted) {
             def.complete(decision)
         }
-        cursorView?.setStatusAndMode("Düşünüyor...", CursorAnimMode.THINKING)
+        cursorView?.setStatusAndMode(tr("Düşünüyor...", "Thinking..."), CursorAnimMode.THINKING)
         armIdleAutoHide()
     }
 
@@ -1084,7 +1120,7 @@ class GeminiCursorOverlay(
             layoutParams = LinearLayout.LayoutParams(dp(13), dp(13)).apply { marginEnd = dp(6) }
         }
         val label = TextView(context).apply {
-            text = "Durdur"
+            text = tr("Durdur", "Stop")
             setTextColor(Color.parseColor("#FCA5A5"))
             textSize = 11.5f
             setTypeface(Typeface.DEFAULT_BOLD)
@@ -1375,7 +1411,7 @@ class GeminiCursorOverlay(
             moveAnimator?.cancel()
             actionAnimator?.cancel()
             flushPendingMoveCallback()
-            statusText = "Tamamlandı"
+            statusText = tr("Tamamlandı", "Done")
             animMode = CursorAnimMode.COMPLETED_CHECK
             swipeActive = false
             longPressActive = false
@@ -1498,7 +1534,7 @@ class GeminiCursorOverlay(
         }
 
         fun playTap(x: Float, y: Float, label: String, onArrived: (() -> Unit)?) {
-            animateMoveTo(x, y, label.ifBlank { "Dokunuluyor" }, CursorAnimMode.TAP) {
+            animateMoveTo(x, y, label.ifBlank { tr("Dokunuluyor", "Tapping") }, CursorAnimMode.TAP) {
                 onArrived?.invoke()
                 actionAnimator?.cancel()
                 tapEffectProgress = 0f
@@ -1521,7 +1557,7 @@ class GeminiCursorOverlay(
         }
 
         fun playLongPress(x: Float, y: Float, durationMs: Long, label: String, onArrived: (() -> Unit)?) {
-            animateMoveTo(x, y, label.ifBlank { "Basılı tutuluyor" }, CursorAnimMode.LONG_PRESS) {
+            animateMoveTo(x, y, label.ifBlank { tr("Basılı tutuluyor", "Long pressing") }, CursorAnimMode.LONG_PRESS) {
                 onArrived?.invoke()
                 actionAnimator?.cancel()
                 longPressActive = true
@@ -1584,9 +1620,9 @@ class GeminiCursorOverlay(
             }
             val resolvedLabel = label.ifBlank {
                 when (dirMode) {
-                    CursorAnimMode.SCROLL_DOWN -> "Aşağı kaydırılıyor"
-                    CursorAnimMode.SCROLL_UP -> "Yukarı kaydırılıyor"
-                    else -> if (dx < 0) "Sola kaydırılıyor" else "Sağa kaydırılıyor"
+                    CursorAnimMode.SCROLL_DOWN -> tr("Aşağı kaydırılıyor", "Scrolling down")
+                    CursorAnimMode.SCROLL_UP -> tr("Yukarı kaydırılıyor", "Scrolling up")
+                    else -> if (dx < 0) tr("Sola kaydırılıyor", "Swiping left") else tr("Sağa kaydırılıyor", "Swiping right")
                 }
             }
             animateMoveTo(x1, y1, resolvedLabel, dirMode) {
@@ -1621,7 +1657,7 @@ class GeminiCursorOverlay(
         }
 
         fun playTyping(x: Float, y: Float, label: String) {
-            animateMoveTo(x, y, label.ifBlank { "Metin yazılıyor" }, CursorAnimMode.TYPING, null)
+            animateMoveTo(x, y, label.ifBlank { tr("Metin yazılıyor", "Typing") }, CursorAnimMode.TYPING, null)
         }
 
         override fun onDetachedFromWindow() {

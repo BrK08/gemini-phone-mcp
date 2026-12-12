@@ -6,25 +6,56 @@ import android.os.Build
 import java.security.SecureRandom
 import java.util.UUID
 
-enum class PermissionMode(val wireName: String, val shortTr: String, val titleTr: String, val subtitleTr: String) {
+enum class AppLanguage(val code: String, val shortLabel: String) {
+    TR("tr", "Türkçe"),
+    EN("en", "English");
+
+    companion object {
+        fun fromCode(code: String?): AppLanguage =
+            entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: TR
+    }
+}
+
+enum class PermissionMode(
+    val wireName: String,
+    val shortTr: String,
+    val titleTr: String,
+    val subtitleTr: String,
+    val shortEn: String,
+    val titleEn: String,
+    val subtitleEn: String
+) {
     FULL_AUTO(
         "full_auto",
         "Tam",
         "Tam Otomatik",
-        "Normal işlemleri direkt uygular; bankacılık ve sistem ayarlarında yine imleç üstü onay ister."
+        "Normal işlemleri direkt uygular; bankacılık ve sistem ayarlarında yine imleç üstü onay ister.",
+        "Full",
+        "Full Auto",
+        "Runs standard actions directly; still prompts on-cursor for banking and system settings."
     ),
     SEMI_AUTO(
         "semi_auto",
         "Yarı",
         "Yarı Otomatik",
-        "Gezinme ve normal tıklamalar serbest; yazı yazma, gönder/sil ve bankacılıkta onay ister."
+        "Gezinme ve normal tıklamalar serbest; yazı yazma, gönder/sil ve bankacılıkta onay ister.",
+        "Semi",
+        "Semi Auto",
+        "Navigation and normal taps run freely; asks approval for typing, send/delete, and banking."
     ),
     RESTRICTIVE(
         "restrictive",
         "Sıkı",
         "Kısıtlayıcı",
-        "Her tıklama, kaydırma, yazı ve uygulama açılışında onay ister; bankacılık ekstra korumalıdır."
+        "Her tıklama, kaydırma, yazı ve uygulama açılışında onay ister; bankacılık ekstra korumalıdır.",
+        "Strict",
+        "Restrictive",
+        "Prompts before every tap, swipe, typing, and app launch; banking has extra protection."
     );
+
+    fun shortLabel(lang: AppLanguage): String = if (lang == AppLanguage.EN) shortEn else shortTr
+    fun title(lang: AppLanguage): String = if (lang == AppLanguage.EN) titleEn else titleTr
+    fun subtitle(lang: AppLanguage): String = if (lang == AppLanguage.EN) subtitleEn else subtitleTr
 
     companion object {
         fun fromWire(value: String?): PermissionMode =
@@ -132,6 +163,10 @@ class SecurityConfig(context: Context) {
             val model = Build.MODEL.orEmpty().trim()
             return if (model.startsWith(brand, ignoreCase = true)) model else "$brand $model".trim()
         }
+
+    var appLanguage: AppLanguage
+        get() = AppLanguage.fromCode(prefs.getString("app_language", AppLanguage.TR.code))
+        set(value) = prefs.edit().putString("app_language", value.code).apply()
 
     var relayUrl: String
         get() = prefs.getString("relay_url", DEFAULT_RELAY_URL)?.trim()?.trimEnd('/') ?: DEFAULT_RELAY_URL

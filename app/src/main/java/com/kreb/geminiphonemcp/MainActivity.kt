@@ -31,6 +31,7 @@ import androidx.appcompat.widget.SwitchCompat
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.kreb.geminiphonemcp.net.RelaySocketClient
+import com.kreb.geminiphonemcp.security.AppLanguage
 import com.kreb.geminiphonemcp.security.PermissionMode
 import com.kreb.geminiphonemcp.security.SecurityConfig
 import com.kreb.geminiphonemcp.service.GeminiAccessibilityService
@@ -46,6 +47,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var config: SecurityConfig
     private lateinit var httpHelper: RelaySocketClient
 
+    private var lastPairingCode: String? = null
+    private var lastPairingWasError = false
+
     private lateinit var statusDot: View
     private lateinit var statusText: TextView
     private lateinit var pairingCodeText: TextView
@@ -58,7 +62,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var overlayStatusBadge: TextView
     private lateinit var batteryStatusBadge: TextView
 
-    private val segmentViews = mutableMapOf<PermissionMode, TextView>()
+    private val modeSegments = mutableMapOf<PermissionMode, TextView>()
+    private val langSegments = mutableMapOf<AppLanguage, TextView>()
+
+    private fun tr(trText: String, enText: String): String =
+        if (config.appLanguage == AppLanguage.EN) enText else trText
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -73,7 +81,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        setContentView(buildMinimalistUi())
+        rebuildUi()
 
         GeminiAccessibilityService.onStatusListener = { state ->
             runOnUiThread { updateConnectionStateUi(state) }
@@ -91,6 +99,31 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         GeminiAccessibilityService.onStatusListener = null
         uiScope.cancel()
+    }
+
+    private fun rebuildUi() {
+        modeSegments.clear()
+        langSegments.clear()
+        setContentView(buildMinimalistUi())
+        refreshPairingDisplay()
+        refreshPermissionsUi()
+        refreshProtectedCount()
+        updateConnectionStateUi(GeminiAccessibilityService.connectionState)
+    }
+
+    private fun refreshPairingDisplay() {
+        val code = lastPairingCode
+        if (!code.isNullOrBlank()) {
+            pairingCodeText.text = code
+            pairingSubText.text = if (lastPairingWasError) {
+                tr("Bağlantı hatası · Tekrar deneyin", "Connection error · Tap to retry")
+            } else {
+                tr("Panoya kopyalandı · Gemini '+ Custom' ekranına girin", "Copied · Enter code in Gemini '+ Custom'")
+            }
+        } else {
+            pairingCodeText.text = "---- ----"
+            pairingSubText.text = tr("Yeni eşleştirme kodu için dokunun · 10 dk geçerli", "Tap for pairing code · Valid 10m")
+        }
     }
 
     private fun buildMinimalistUi(): View {
@@ -130,7 +163,7 @@ class MainActivity : AppCompatActivity() {
                 letterSpacing = -0.02f
             })
             addView(TextView(context).apply {
-                text = "${config.deviceName} · v1.4.0"
+                text = "${config.deviceName} · v1.6.0"
                 setTextColor(Color.parseColor("#71717A"))
                 textSize = 12f
             })
@@ -151,7 +184,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         statusText = TextView(this).apply {
-            text = "Kapalı"
+            text = tr("Kapalı", "Off")
             setTextColor(Color.parseColor("#D4D4D8"))
             textSize = 11.5f
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -181,11 +214,11 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(12) }
             setOnClickListener {
-                val cur = pairingCodeText.text.toString()
-                if (!cur.contains("-") || cur.startsWith("-")) {
+                val cur = lastPairingCode
+                if (cur.isNullOrBlank() || lastPairingWasError) {
                     generatePairingCode()
                 } else {
-                    copyText(cur, "Eşleştirme kodu kopyalandı")
+                    copyText(cur, tr("Eşleştirme kodu kopyalandı", "Pairing code copied"))
                 }
             }
         }
@@ -198,7 +231,6 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
         }
         pairingSubText = TextView(this).apply {
-            text = "Yeni eşleştirme kodu için dokunun · 10 dk geçerli"
             setTextColor(Color.parseColor("#71717A"))
             textSize = 11.5f
             gravity = Gravity.CENTER
@@ -214,7 +246,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         primaryConnectBtn = TextView(this).apply {
-            text = "Bağlan"
+            text = tr("Bağlan", "Connect")
             setTextColor(Color.parseColor("#09090B"))
             textSize = 13.5f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -227,7 +259,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 val svc = GeminiAccessibilityService.instance
                 if (svc == null) {
-                    toast("Önce Erişilebilirlik iznini açın.")
+                    toast(tr("Önce Erişilebilirlik iznini açın.", "Enable Accessibility service first."))
                     openAccessibilitySettings()
                 } else if (GeminiAccessibilityService.connectionState == "connected" ||
                     GeminiAccessibilityService.connectionState == "connecting"
@@ -240,20 +272,20 @@ class MainActivity : AppCompatActivity() {
         }
         heroActions.addView(primaryConnectBtn)
 
-        heroActions.addView(makeTonalButton("Yeni Kod", 1f) {
+        heroActions.addView(makeTonalButton(tr("Yeni Kod", "New Code"), 1f) {
             generatePairingCode()
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
         })
 
         heroActions.addView(makeTonalButton("URL", 0.65f) {
-            copyText("${config.relayUrl}/mcp", "MCP URL panoya kopyalandı")
+            copyText("${config.relayUrl}/mcp", tr("MCP URL panoya kopyalandı", "MCP URL copied"))
         })
 
         heroSurface.addView(heroActions)
         root.addView(heroSurface)
 
-        root.addView(makeSectionLabel("İZİN MODU"))
+        root.addView(makeSectionLabel(tr("İZİN MODU", "PERMISSION MODE")))
 
         val segWrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -273,7 +305,7 @@ class MainActivity : AppCompatActivity() {
 
         for (mode in PermissionMode.entries) {
             val seg = TextView(this).apply {
-                text = mode.shortTr
+                text = mode.shortLabel(config.appLanguage)
                 textSize = 13f
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                 gravity = Gravity.CENTER
@@ -282,9 +314,10 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener {
                     config.permissionMode = mode
                     refreshModeSegments()
+                    GeminiAccessibilityService.instance?.applyLanguageSetting()
                 }
             }
-            segmentViews[mode] = seg
+            modeSegments[mode] = seg
             segTrack.addView(seg)
         }
         segWrap.addView(segTrack)
@@ -298,38 +331,41 @@ class MainActivity : AppCompatActivity() {
         refreshModeSegments()
         root.addView(segWrap)
 
-        root.addView(makeSectionLabel("KONTROL & DENEYİM"))
+        root.addView(makeSectionLabel(tr("KONTROL & DENEYİM", "CONTROL & EXPERIENCE")))
 
         val expGroup = makeGroupedSurface()
         expGroup.addView(makeSwitchRow(
-            "Hızlı Gemini Barı",
-            "Ekran kenarında ince tutamaç · Otomatik @Gemini Phone Mcp ekler",
+            tr("Hızlı Gemini Barı", "Quick Gemini Bar"),
+            tr("Ekran kenarında ince tutamaç · Otomatik @Gemini Phone Mcp ekler", "Edge handle · Auto-prepends @Gemini Phone Mcp"),
             config.chatBubbleEnabled
         ) { checked ->
             config.chatBubbleEnabled = checked
             GeminiAccessibilityService.instance?.refreshChatBubbleState()
-            toast(if (checked) "Hızlı Gemini tutamacı açıldı" else "Hızlı Gemini tutamacı kapatıldı")
+            toast(
+                if (checked) tr("Hızlı Gemini tutamacı açıldı", "Quick Gemini handle enabled")
+                else tr("Hızlı Gemini tutamacı kapatıldı", "Quick Gemini handle disabled")
+            )
         })
         expGroup.addView(makeDivider())
         expGroup.addView(makeSwitchRow(
-            "Simgeye Tıklayarak Aç",
-            "Uygulamaları ana ekranda bulup imleçle dokunarak açar",
+            tr("Simgeye Tıklayarak Aç", "Tap Icon to Open"),
+            tr("Uygulamaları ana ekranda bulup imleçle dokunarak açar", "Finds and taps app icons on the home screen"),
             config.visualAppTapEnabled
         ) { checked ->
             config.visualAppTapEnabled = checked
         })
         expGroup.addView(makeDivider())
         expGroup.addView(makeActionRow(
-            "Hızlı Barı Şimdi Aç",
-            "Ekranın altında Gemini'a sorun çubuğunu göster",
+            tr("Hızlı Barı Şimdi Aç", "Open Quick Bar Now"),
+            tr("Ekranın altında Gemini'a sorun çubuğunu göster", "Show the Gemini prompt bar at the bottom"),
             null
         ) {
             val svc = GeminiAccessibilityService.instance
             if (svc == null) {
-                toast("Önce Erişilebilirlik iznini açın.")
+                toast(tr("Önce Erişilebilirlik iznini açın.", "Enable Accessibility service first."))
                 openAccessibilitySettings()
             } else if (!Settings.canDrawOverlays(this)) {
-                toast("Üstte gösterme iznini açın.")
+                toast(tr("Üstte gösterme iznini açın.", "Enable display over other apps first."))
                 openOverlaySettings()
             } else {
                 config.chatBubbleEnabled = true
@@ -338,16 +374,16 @@ class MainActivity : AppCompatActivity() {
         })
         expGroup.addView(makeDivider())
         expGroup.addView(makeActionRow(
-            "İmleç Animasyonlarını Test Et",
-            "Tarama, dokunma, kaydırma, basılı tutma ve tik özeti demosu",
+            tr("İmleç Animasyonlarını Test Et", "Test Cursor Animations"),
+            tr("Tarama, dokunma, kaydırma, basılı tutma ve tik özeti demosu", "Demo scan, tap, scroll, long-press, and summary check"),
             null
         ) {
             val svc = GeminiAccessibilityService.instance
             if (svc == null) {
-                toast("Önce Erişilebilirlik iznini açın.")
+                toast(tr("Önce Erişilebilirlik iznini açın.", "Enable Accessibility service first."))
                 openAccessibilitySettings()
             } else if (!Settings.canDrawOverlays(this)) {
-                toast("Üstte gösterme iznini açın.")
+                toast(tr("Üstte gösterme iznini açın.", "Enable display over other apps first."))
                 openOverlaySettings()
             } else {
                 svc.runVisualDemo()
@@ -355,35 +391,88 @@ class MainActivity : AppCompatActivity() {
         })
         root.addView(expGroup)
 
-        root.addView(makeSectionLabel("GÜVENLİK & GİZLİLİK"))
+        root.addView(makeSectionLabel(tr("GÜVENLİK & DİL", "SECURITY & LANGUAGE")))
 
         val secGroup = makeGroupedSurface()
         secGroup.addView(makeSwitchRow(
-            "Gizlilik Kalkanı",
-            "Şifre, kart no, IBAN, TCKN ve OTP kodlarını cihazda maskeler",
+            tr("Gizlilik Kalkanı", "Privacy Shield"),
+            tr("Şifre, kart no, IBAN, TCKN ve OTP kodlarını cihazda maskeler", "Masks passwords, cards, IBAN, TCKN, and OTP on-device"),
             config.privacyShieldEnabled
         ) { checked ->
             config.privacyShieldEnabled = checked
         })
+        secGroup.addView(makeDivider())
+
+        val langRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(13), dp(14), dp(13))
+        }
+        val langLabels = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(10)
+            }
+            addView(TextView(context).apply {
+                text = tr("Uygulama Dili", "App Language")
+                setTextColor(Color.parseColor("#F4F4F5"))
+                textSize = 14f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            })
+            addView(TextView(context).apply {
+                text = tr("Türkçe / English arayüz ve imleç metinleri", "Turkish / English UI & cursor labels")
+                setTextColor(Color.parseColor("#71717A"))
+                textSize = 12f
+                setPadding(0, dp(2), 0, 0)
+            })
+        }
+        val langTrack = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = ContextCompat.getDrawable(context, R.drawable.bg_seg_track)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        for (lang in AppLanguage.entries) {
+            val btn = TextView(this).apply {
+                text = if (lang == AppLanguage.TR) "TR" else "EN"
+                textSize = 12f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setOnClickListener {
+                    if (config.appLanguage != lang) {
+                        config.appLanguage = lang
+                        GeminiAccessibilityService.instance?.applyLanguageSetting()
+                        rebuildUi()
+                    }
+                }
+            }
+            langSegments[lang] = btn
+            langTrack.addView(btn)
+        }
+        refreshLangSegments()
+        langRow.addView(langLabels)
+        langRow.addView(langTrack)
+        secGroup.addView(langRow)
+
         secGroup.addView(makeDivider())
         protectedCountBadge = TextView(this).apply {
             setTextColor(Color.parseColor("#71717A"))
             textSize = 12f
         }
         secGroup.addView(makeActionRow(
-            "Korumalı Uygulamalar",
-            "Bankacılık ve finans uygulamalarında imleç üstü onay",
+            tr("Korumalı Uygulamalar", "Protected Apps"),
+            tr("Bankacılık ve finans uygulamalarında imleç üstü onay", "Require on-cursor approval for banking & finance apps"),
             protectedCountBadge
         ) {
             showProtectedAppsDialog()
         })
         secGroup.addView(makeDivider())
-        secGroup.addView(makeDestructiveRow("Tüm Oturumları Sıfırla") {
+        secGroup.addView(makeDestructiveRow(tr("Tüm Oturumları Sıfırla", "Reset All Sessions")) {
             revokeAllSessions()
         })
         root.addView(secGroup)
 
-        root.addView(makeSectionLabel("CİHAZ İZİNLERİ"))
+        root.addView(makeSectionLabel(tr("CİHAZ İZİNLERİ", "DEVICE PERMISSIONS")))
 
         val permGroup = makeGroupedSurface()
         accessibilityStatusBadge = makeStatusBadge()
@@ -391,26 +480,29 @@ class MainActivity : AppCompatActivity() {
         batteryStatusBadge = makeStatusBadge()
 
         permGroup.addView(makeActionRow(
-            "Erişilebilirlik Servisi",
-            "Ekran okuma ve imleç tıklamaları için gerekli",
+            tr("Erişilebilirlik Servisi", "Accessibility Service"),
+            tr("Ekran okuma ve imleç tıklamaları için gerekli", "Required for screen reading and cursor gestures"),
             accessibilityStatusBadge
         ) { openAccessibilitySettings() })
         permGroup.addView(makeDivider())
         permGroup.addView(makeActionRow(
-            "Üstte Gösterme",
-            "İmleç, hızlı bar ve onay kartı için gerekli",
+            tr("Üstte Gösterme", "Display Over Other Apps"),
+            tr("İmleç, hızlı bar ve onay kartı için gerekli", "Required for cursor, quick bar, and approval card"),
             overlayStatusBadge
         ) { openOverlaySettings() })
         permGroup.addView(makeDivider())
         permGroup.addView(makeActionRow(
-            "Pil Kısıtlaması",
-            "Arka planda bağlantının kopmaması için önerilir",
+            tr("Pil Kısıtlaması", "Battery Optimization"),
+            tr("Arka planda bağlantının kopmaması için önerilir", "Recommended to keep background connection alive"),
             batteryStatusBadge
         ) { requestBatteryIgnore() })
         root.addView(permGroup)
 
         root.addView(TextView(this).apply {
-            text = "Android 13+ / Xiaomi cihazlarda Erişilebilirlik anahtarı kapalı görünürse: Uygulama Bilgileri → Sağ üst 3 nokta → Kısıtlı ayarlara izin ver."
+            text = tr(
+                "Android 13+ / Xiaomi cihazlarda Erişilebilirlik anahtarı kapalı görünürse: Uygulama Bilgileri → Sağ üst 3 nokta → Kısıtlı ayarlara izin ver.",
+                "On Android 13+ / Xiaomi, if Accessibility toggle is restricted: App Info → Top-right 3 dots → Allow restricted settings."
+            )
             setTextColor(Color.parseColor("#52525B"))
             textSize = 11.5f
             setPadding(dp(4), 0, dp(4), dp(8))
@@ -575,7 +667,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshModeSegments() {
         val selected = config.permissionMode
-        for ((mode, tv) in segmentViews) {
+        val lang = config.appLanguage
+        for ((mode, tv) in modeSegments) {
+            tv.text = mode.shortLabel(lang)
             if (mode == selected) {
                 tv.background = ContextCompat.getDrawable(this, R.drawable.bg_seg_active)
                 tv.setTextColor(Color.parseColor("#09090B"))
@@ -584,11 +678,25 @@ class MainActivity : AppCompatActivity() {
                 tv.setTextColor(Color.parseColor("#A1A1AA"))
             }
         }
-        modeDescText.text = "${selected.titleTr}: ${selected.subtitleTr}"
+        modeDescText.text = "${selected.title(lang)}: ${selected.subtitle(lang)}"
+    }
+
+    private fun refreshLangSegments() {
+        val selected = config.appLanguage
+        for ((lang, tv) in langSegments) {
+            if (lang == selected) {
+                tv.background = ContextCompat.getDrawable(this, R.drawable.bg_seg_active)
+                tv.setTextColor(Color.parseColor("#09090B"))
+            } else {
+                tv.background = null
+                tv.setTextColor(Color.parseColor("#A1A1AA"))
+            }
+        }
     }
 
     private fun refreshProtectedCount() {
-        protectedCountBadge.text = "${config.getProtectedPackages().size} uygulama"
+        val count = config.getProtectedPackages().size
+        protectedCountBadge.text = tr("$count uygulama", "$count apps")
     }
 
     private fun generatePairingCode() {
@@ -596,12 +704,15 @@ class MainActivity : AppCompatActivity() {
         uiScope.launch {
             val res = httpHelper.createPairingCode()
             if (res.ok) {
-                pairingCodeText.text = res.code
-                pairingSubText.text = "Panoya kopyalandı · Gemini '+ Custom' ekranına girin"
-                copyText(res.code, "Eşleştirme kodu panoya kopyalandı")
+                lastPairingCode = res.code
+                lastPairingWasError = false
+                refreshPairingDisplay()
+                copyText(res.code, tr("Eşleştirme kodu panoya kopyalandı", "Pairing code copied"))
                 GeminiAccessibilityService.instance?.startRelay()
             } else {
-                pairingCodeText.text = "HATA"
+                lastPairingCode = tr("HATA", "ERROR")
+                lastPairingWasError = true
+                pairingCodeText.text = lastPairingCode
                 pairingSubText.text = res.error
             }
         }
@@ -609,20 +720,26 @@ class MainActivity : AppCompatActivity() {
 
     private fun revokeAllSessions() {
         AlertDialog.Builder(this)
-            .setTitle("Oturumları Sıfırla")
-            .setMessage("Bağlı tüm Gemini MCP oturumları iptal edilecek ve cihaz anahtarı yenilenecek. Devam edilsin mi?")
-            .setPositiveButton("Sıfırla") { _, _ ->
+            .setTitle(tr("Oturumları Sıfırla", "Reset Sessions"))
+            .setMessage(
+                tr(
+                    "Bağlı tüm Gemini MCP oturumları iptal edilecek ve cihaz anahtarı yenilenecek. Devam edilsin mi?",
+                    "All connected Gemini MCP sessions will be revoked and device secret rotated. Continue?"
+                )
+            )
+            .setPositiveButton(tr("Sıfırla", "Reset")) { _, _ ->
                 uiScope.launch {
                     httpHelper.revokeAllSessions()
                     config.rotateDeviceSecret()
                     config.clearTempAllows()
                     GeminiAccessibilityService.instance?.stopRelay()
-                    pairingCodeText.text = "---- ----"
-                    pairingSubText.text = "Tüm oturumlar iptal edildi · Yeni kod oluşturun"
-                    toast("Oturumlar sıfırlandı")
+                    lastPairingCode = null
+                    lastPairingWasError = false
+                    refreshPairingDisplay()
+                    toast(tr("Oturumlar sıfırlandı", "Sessions reset"))
                 }
             }
-            .setNegativeButton("Vazgeç", null)
+            .setNegativeButton(tr("Vazgeç", "Cancel"), null)
             .show()
     }
 
@@ -639,27 +756,27 @@ class MainActivity : AppCompatActivity() {
         val checked = apps.map { protectedSet.contains(it.first) }.toBooleanArray()
 
         AlertDialog.Builder(this)
-            .setTitle("Korumalı Uygulamalar")
+            .setTitle(tr("Korumalı Uygulamalar", "Protected Apps"))
             .setMultiChoiceItems(names, checked) { _, which, isChecked ->
                 config.setPackageProtected(apps[which].first, isChecked)
                 refreshProtectedCount()
             }
-            .setPositiveButton("Tamam", null)
+            .setPositiveButton(tr("Tamam", "Done"), null)
             .show()
     }
 
     private fun refreshPermissionsUi() {
         val accOn = isAccessibilityEnabled()
-        accessibilityStatusBadge.text = if (accOn) "Açık" else "Ayarla"
+        accessibilityStatusBadge.text = if (accOn) tr("Açık", "On") else tr("Ayarla", "Set")
         accessibilityStatusBadge.setTextColor(Color.parseColor(if (accOn) "#34D399" else "#FBBF24"))
 
         val ovOn = Settings.canDrawOverlays(this)
-        overlayStatusBadge.text = if (ovOn) "Açık" else "Ayarla"
+        overlayStatusBadge.text = if (ovOn) tr("Açık", "On") else tr("Ayarla", "Set")
         overlayStatusBadge.setTextColor(Color.parseColor(if (ovOn) "#34D399" else "#FBBF24"))
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val batOk = pm.isIgnoringBatteryOptimizations(packageName)
-        batteryStatusBadge.text = if (batOk) "Muaf" else "Ayarla"
+        batteryStatusBadge.text = if (batOk) tr("Muaf", "Exempt") else tr("Ayarla", "Set")
         batteryStatusBadge.setTextColor(Color.parseColor(if (batOk) "#34D399" else "#A1A1AA"))
     }
 
@@ -668,18 +785,18 @@ class MainActivity : AppCompatActivity() {
         when (state) {
             "connected" -> {
                 dot?.setColor(Color.parseColor("#34D399"))
-                statusText.text = "Bağlı"
-                primaryConnectBtn.text = "Bağlantıyı Kes"
+                statusText.text = tr("Bağlı", "Connected")
+                primaryConnectBtn.text = tr("Bağlantıyı Kes", "Disconnect")
             }
             "connecting", "reconnecting" -> {
                 dot?.setColor(Color.parseColor("#FBBF24"))
-                statusText.text = "Bağlanıyor"
-                primaryConnectBtn.text = "Durdur"
+                statusText.text = tr("Bağlanıyor", "Connecting")
+                primaryConnectBtn.text = tr("Durdur", "Stop")
             }
             else -> {
                 dot?.setColor(Color.parseColor("#52525B"))
-                statusText.text = "Kapalı"
-                primaryConnectBtn.text = "Bağlan"
+                statusText.text = tr("Kapalı", "Off")
+                primaryConnectBtn.text = tr("Bağlan", "Connect")
             }
         }
     }

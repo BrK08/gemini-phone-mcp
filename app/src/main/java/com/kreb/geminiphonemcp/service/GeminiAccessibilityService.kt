@@ -13,6 +13,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Path
 import android.graphics.Rect
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.util.DisplayMetrics
@@ -40,6 +41,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class GeminiAccessibilityService : AccessibilityService() {
 
@@ -303,23 +305,9 @@ class GeminiAccessibilityService : AccessibilityService() {
         inputNode.getBoundsInScreen(inputRect)
         val ix = (inputRect.left + inputRect.right) / 2f
         val iy = (inputRect.top + inputRect.bottom) / 2f
-        overlay.playTyping(ix, iy, "Komut aktarılıyor")
+        overlay.playTyping(ix, iy, "Harf harf yazılıyor")
 
-        var setOk = injectTextIntoNode(inputNode, finalPrompt, clearFirst = true)
-        if (!setOk) {
-            val (w, h) = getScreenSize()
-            val tx = if (ix > 10f && iy > 10f) ix else w * 0.45f
-            val ty = if (ix > 10f && iy > 10f) iy else h * 0.85f
-            performTapGesture(tx, ty, 65L)
-            delay(260)
-            val rootFocused = rootInActiveWindow
-            val focusedNow = rootFocused?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(rootFocused)
-            if (focusedNow != null) {
-                setOk = injectTextIntoNode(focusedNow, finalPrompt, clearFirst = true)
-                focusedNow.recycle()
-            }
-            rootFocused?.recycle()
-        }
+        val setOk = performHumanTyping(inputNode, finalPrompt, clearFirst = true, tx = ix, ty = iy)
         inputNode.recycle()
 
         if (!setOk) {
@@ -441,7 +429,7 @@ class GeminiAccessibilityService : AccessibilityService() {
             overlay.playLongPressAndAwaitArrival(w * 0.68f, h * 0.44f, 1100L, "Basılı tutuluyor")
             delay(1650)
 
-            overlay.playTyping(w * 0.46f, h * 0.58f, "Metin yazılıyor")
+            overlay.playTyping(w * 0.46f, h * 0.58f, "Harf harf yazılıyor")
             delay(1100)
 
             overlay.showTaskSummary("Demo tamamlandı: Tarama, dokunma, kaydırma ve basılı tutma test edildi.")
@@ -502,6 +490,65 @@ class GeminiAccessibilityService : AccessibilityService() {
             .build()
     }
 
+    private fun resolveStreamType(streamName: String?): Int = when (streamName?.lowercase()) {
+        "ring", "ringer", "zil" -> AudioManager.STREAM_RING
+        "notification", "bildirim" -> AudioManager.STREAM_NOTIFICATION
+        "alarm" -> AudioManager.STREAM_ALARM
+        "call", "arama", "voice_call" -> AudioManager.STREAM_VOICE_CALL
+        else -> AudioManager.STREAM_MUSIC
+    }
+
+    private fun getVolumeSnapshot(audioManager: AudioManager): JSONObject {
+        fun streamObj(streamType: Int): JSONObject {
+            val cur = audioManager.getStreamVolume(streamType)
+            val maxVol = audioManager.getStreamMaxVolume(streamType).coerceAtLeast(1)
+            val pct = ((cur.toFloat() / maxVol.toFloat()) * 100f).roundToInt()
+            return JSONObject().apply {
+                put("level", cur)
+                put("max", maxVol)
+                put("percent", pct)
+            }
+        }
+        return JSONObject().apply {
+            put("media", streamObj(AudioManager.STREAM_MUSIC))
+            put("ring", streamObj(AudioManager.STREAM_RING))
+            put("notification", streamObj(AudioManager.STREAM_NOTIFICATION))
+            put("alarm", streamObj(AudioManager.STREAM_ALARM))
+        }
+    }
+
+    private fun adjustDeviceVolume(args: JSONObject): JSONObject {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val streamType = resolveStreamType(args.optString("stream", "media"))
+        val maxVol = am.getStreamMaxVolume(streamType).coerceAtLeast(1)
+        val currentVol = am.getStreamVolume(streamType)
+
+        val targetVol = if (args.has("volume_percent") && !args.isNull("volume_percent")) {
+            val pct = args.optDouble("volume_percent", 50.0).coerceIn(0.0, 100.0)
+            ((pct / 100.0) * maxVol).roundToInt().coerceIn(0, maxVol)
+        } else {
+            when (args.optString("direction", "").lowercase()) {
+                "up", "artir", "artır" -> (currentVol + max(1, (maxVol * 0.15f).roundToInt())).coerceIn(0, maxVol)
+                "down", "azalt" -> (currentVol - max(1, (maxVol * 0.15f).roundToInt())).coerceIn(0, maxVol)
+                "mute", "sessiz" -> 0
+                else -> currentVol
+            }
+        }
+
+        am.setStreamVolume(streamType, targetVol, AudioManager.FLAG_SHOW_UI)
+        val actualVol = am.getStreamVolume(streamType)
+        val actualPct = ((actualVol.toFloat() / maxVol.toFloat()) * 100f).roundToInt()
+        return JSONObject().apply {
+            put("ok", true)
+            put("action", "set_volume")
+            put("stream", args.optString("stream", "media"))
+            put("level", actualVol)
+            put("max", maxVol)
+            put("percent", actualPct)
+            put("volumes", getVolumeSnapshot(am))
+        }
+    }
+
     private suspend fun handleCommand(cmd: String, args: JSONObject): JSONObject {
         if (!config.remoteEnabled) {
             return errorJson("Uzaktan kontrol kullanıcı tarafından durduruldu.")
@@ -515,6 +562,32 @@ class GeminiAccessibilityService : AccessibilityService() {
         val mode = config.permissionMode
 
         return when (cmd) {
+            "set_volume" -> {
+                val (w, h) = getScreenSize()
+                val pctLabel = if (args.has("volume_percent") && !args.isNull("volume_percent")) {
+                    "%${args.optDouble("volume_percent").roundToInt()}"
+                } else {
+                    args.optString("direction", "ayarla")
+                }
+                val approval = checkPermissionAndPrompt(
+                    actionType = "set_volume",
+                    targetX = w * 0.90f,
+                    targetY = h * 0.35f,
+                    activePkg = activePkg,
+                    isProtected = isProtected,
+                    isSettings = isSettings,
+                    actionLabel = args.optString("label", "Ses seviyesi: $pctLabel")
+                )
+                if (!approval.allowed) return errorJson(approval.reason)
+
+                overlay.setStatus("Ses: $pctLabel", CursorAnimMode.SCANNING)
+                val res = adjustDeviceVolume(args)
+                delay(220)
+                lastTaskSummary = "Ses seviyesi %${res.optInt("percent")} yapıldı."
+                overlay.enterThinking()
+                res
+            }
+
             "show_summary" -> {
                 val summaryText = args.optString("text", "").ifBlank {
                     lastTaskSummary.ifBlank { "Görev tamamlandı." }
@@ -526,6 +599,7 @@ class GeminiAccessibilityService : AccessibilityService() {
 
             "get_device_status" -> {
                 val (w, h) = getScreenSize()
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
                 JSONObject().apply {
                     put("ok", true)
                     put("device_name", config.deviceName)
@@ -535,6 +609,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                     put("is_protected_app", isProtected)
                     put("permission_mode", mode.wireName)
                     put("privacy_shield", config.privacyShieldEnabled)
+                    put("volumes", getVolumeSnapshot(am))
                 }
             }
 
@@ -654,7 +729,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                 val clearFirst = args.optBoolean("clear_first", true)
                 val submit = args.optBoolean("submit", false)
                 val preview = if (text.length > 24) text.take(23) + "…" else text
-                val label = args.optString("label", "Yazılıyor: \"$preview\"")
+                val label = args.optString("label", "Harf harf yazılıyor: \"$preview\"")
 
                 val approval = checkPermissionAndPrompt(
                     actionType = "type_text",
@@ -672,8 +747,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                     performTapGesture(tx, ty, 65L)
                     delay(360)
                 }
-                overlay.playTyping(tx, ty, "Metin yazılıyor")
-                delay(220)
+                overlay.playTyping(tx, ty, "Harf harf yazılıyor")
                 val ok = performUnicodeInput(text, clearFirst, submit, tx, ty)
                 delay(220)
                 lastTaskSummary = "\"$preview\" yazıldı."
@@ -1055,34 +1129,66 @@ class GeminiAccessibilityService : AccessibilityService() {
         return def.await()
     }
 
-    private fun injectTextIntoNode(target: AccessibilityNodeInfo, text: String, clearFirst: Boolean): Boolean {
-        val finalText = if (clearFirst) text else (target.text?.toString().orEmpty() + text)
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, finalText)
+    private suspend fun performHumanTyping(
+        target: AccessibilityNodeInfo,
+        text: String,
+        clearFirst: Boolean,
+        tx: Float,
+        ty: Float
+    ): Boolean {
+        target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        if (clearFirst) {
+            val clearArgs = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+            }
+            target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clearArgs)
+            delay(60L)
         }
-        if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-            return true
+
+        val prefix = if (clearFirst) "" else (target.text?.toString().orEmpty())
+        val sb = StringBuilder(prefix)
+        var anyCharSet = false
+
+        for (i in 0 until text.length) {
+            val ch = text[i]
+            if (Character.isSurrogate(ch)) {
+                if (Character.isHighSurrogate(ch) && i + 1 < text.length && Character.isLowSurrogate(text[i + 1])) {
+                    sb.append(ch).append(text[i + 1])
+                } else {
+                    continue
+                }
+            } else {
+                sb.append(ch)
+            }
+
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, sb.toString())
+            }
+            if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                anyCharSet = true
+            }
+            if (i % 10 == 9) {
+                val shown = sb.toString().takeLast(22)
+                overlay.playTyping(tx, ty, "Yazılıyor: \"$shown\"")
+            }
+            delay(55L)
         }
+
+        if (anyCharSet) return true
+
         try {
-            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val prevClip = cm.primaryClip
             cm.setPrimaryClip(ClipData.newPlainText("gemini_input", text))
-            if (clearFirst) {
-                val selectAll = Bundle().apply {
-                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
-                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, target.text?.length ?: 0)
-                }
-                target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selectAll)
-            }
             val pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
             if (prevClip != null) cm.setPrimaryClip(prevClip)
             if (pasted) return true
         } catch (_: Exception) {}
+
         return false
     }
 
-    private fun performUnicodeInput(
+    private suspend fun performUnicodeInput(
         text: String,
         clearFirst: Boolean,
         submit: Boolean,
@@ -1097,7 +1203,7 @@ class GeminiAccessibilityService : AccessibilityService() {
             root.recycle()
             return false
         }
-        val ok = injectTextIntoNode(focused, text, clearFirst)
+        val ok = performHumanTyping(focused, text, clearFirst, fallbackX, fallbackY)
         if (submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }

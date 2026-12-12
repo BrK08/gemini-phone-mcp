@@ -69,7 +69,7 @@ enum class CursorAnimMode {
     SCROLL_UP,
     SWIPE_HORIZ,
     TYPING,
-    COMPLETED,
+    COMPLETED_CHECK,
     SUMMARY,
     WARNING
 }
@@ -96,6 +96,7 @@ class GeminiCursorOverlay(
     private var barOffsetAnimator: ValueAnimator? = null
     private var lastBarTargetY = 0
     private var keyboardCurrentlyOpen = false
+    private var orbDockRight = true
 
     private var idleAutoHideRunnable: Runnable? = null
     private var summaryDismissRunnable: Runnable? = null
@@ -250,13 +251,13 @@ class GeminiCursorOverlay(
                 showKillSwitch()
             }
             val clean = summaryText.trim().replace(Regex("\\s+"), " ").take(105)
-            cursorView?.setSummary(clean.ifBlank { "Görev tamamlandı." })
+            cursorView?.playCompletionCheckAndSummary(clean.ifBlank { "Görev tamamlandı." })
 
             val autoHide = Runnable {
                 hideCursorAndKillSwitch()
             }
             summaryDismissRunnable = autoHide
-            mainHandler.postDelayed(autoHide, 15000L)
+            mainHandler.postDelayed(autoHide, 7000L)
         }
     }
 
@@ -420,18 +421,20 @@ class GeminiCursorOverlay(
             if (!canDrawOverlays() || quickOrbView != null) return@post
             refreshScreenMetrics()
 
-            val orb = GeminiOrbView(context)
-            val size = dp(48)
+            val handleW = dp(24)
+            val handleH = dp(64)
+            orbDockRight = true
+            val handle = EdgeDockHandleView(context)
             val params = WindowManager.LayoutParams(
-                size,
-                size,
+                handleW,
+                handleH,
                 overlayWindowType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                x = max(dp(8), screenWidth - size - dp(12))
+                x = max(0, screenWidth - handleW)
                 y = (screenHeight * 0.44f).toInt()
             }
 
@@ -441,7 +444,7 @@ class GeminiCursorOverlay(
             var touchY = 0f
             var moved = false
 
-            orb.setOnTouchListener { _, event ->
+            handle.setOnTouchListener { _, event ->
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
                         startX = params.x
@@ -455,24 +458,25 @@ class GeminiCursorOverlay(
                         val dx = (event.rawX - touchX).toInt()
                         val dy = (event.rawY - touchY).toInt()
                         if (abs(dx) > dp(6) || abs(dy) > dp(6)) moved = true
-                        params.x = (startX + dx).coerceIn(dp(6), max(dp(6), screenWidth - size - dp(6)))
-                        params.y = (startY + dy).coerceIn(dp(44), max(dp(44), screenHeight - size - dp(64)))
-                        try { wm.updateViewLayout(orb, params) } catch (_: Exception) {}
+                        params.x = (startX + dx).coerceIn(0, max(0, screenWidth - handleW))
+                        params.y = (startY + dy).coerceIn(dp(44), max(dp(44), screenHeight - handleH - dp(64)))
+                        try { wm.updateViewLayout(handle, params) } catch (_: Exception) {}
                         true
                     }
                     MotionEvent.ACTION_UP -> {
                         if (!moved) {
                             if (quickBarView == null) openQuickBar() else closeQuickBar()
                         } else {
-                            val snapRight = params.x + size / 2 > screenWidth / 2
-                            val targetX = if (snapRight) max(dp(8), screenWidth - size - dp(10)) else dp(10)
+                            orbDockRight = (params.x + handleW / 2) > (screenWidth / 2)
+                            handle.invalidate()
+                            val targetX = if (orbDockRight) max(0, screenWidth - handleW) else 0
                             val fromX = params.x
                             ValueAnimator.ofInt(fromX, targetX).apply {
-                                duration = 240L
+                                duration = 200L
                                 interpolator = DecelerateInterpolator()
                                 addUpdateListener { anim ->
                                     params.x = anim.animatedValue as Int
-                                    try { wm.updateViewLayout(orb, params) } catch (_: Exception) {}
+                                    try { wm.updateViewLayout(handle, params) } catch (_: Exception) {}
                                 }
                                 start()
                             }
@@ -484,8 +488,8 @@ class GeminiCursorOverlay(
             }
 
             try {
-                wm.addView(orb, params)
-                quickOrbView = orb
+                wm.addView(handle, params)
+                quickOrbView = handle
                 quickOrbParams = params
             } catch (_: Exception) {}
         }
@@ -693,9 +697,8 @@ class GeminiCursorOverlay(
                     onLaunchNativeGeminiVoice?.invoke()
                     return
                 }
-                val mcp = isMcpPrefixEnabled?.invoke() ?: true
                 closeQuickBar()
-                onSendToOfficialGemini?.invoke(prompt, mcp)
+                onSendToOfficialGemini?.invoke(prompt, true)
             }
 
             input.addTextChangedListener(object : TextWatcher {
@@ -1067,94 +1070,120 @@ class GeminiCursorOverlay(
         armIdleAutoHide()
     }
 
-    // Ekranı dolduran ayrı "Durdur" butonu yerine sade bir acil durdurma noktası
     private fun showKillSwitch() {
         if (killSwitchView != null || !canDrawOverlays()) return
-        val dotBtn = View(context).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#33F87171"))
-                setStroke(dp(1), Color.parseColor("#99F87171"))
-            }
-            alpha = 0.72f
+        val pill = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = ContextCompat.getDrawable(context, R.drawable.bg_kill_pill)
+            setPadding(dp(10), dp(7), dp(12), dp(7))
+            elevation = dp(8).toFloat()
         }
+        val stopIcon = ImageView(context).apply {
+            setImageResource(R.drawable.ic_stop)
+            layoutParams = LinearLayout.LayoutParams(dp(13), dp(13)).apply { marginEnd = dp(6) }
+        }
+        val label = TextView(context).apply {
+            text = "Durdur"
+            setTextColor(Color.parseColor("#FCA5A5"))
+            textSize = 11.5f
+            setTypeface(Typeface.DEFAULT_BOLD)
+        }
+        pill.addView(stopIcon)
+        pill.addView(label)
 
-        val size = dp(18)
         val params = WindowManager.LayoutParams(
-            size,
-            size,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
             overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
-            x = dp(6)
-            y = (screenHeight * 0.16f).toInt()
+            x = dp(10)
+            y = (screenHeight * 0.24f).toInt()
         }
 
-        dotBtn.setOnClickListener { onKillSwitch() }
+        var initialY = 0
+        var initialTouchY = 0f
+        var moved = false
+        pill.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialY = params.y
+                    initialTouchY = event.rawY
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = (event.rawY - initialTouchY).toInt()
+                    if (abs(dy) > dp(6)) moved = true
+                    params.y = (initialY + dy).coerceIn(dp(48), max(dp(48), screenHeight - dp(120)))
+                    try { wm.updateViewLayout(pill, params) } catch (_: Exception) {}
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) onKillSwitch()
+                    true
+                }
+                else -> false
+            }
+        }
 
         try {
-            wm.addView(dotBtn, params)
-            killSwitchView = dotBtn
+            wm.addView(pill, params)
+            killSwitchView = pill
         } catch (_: Exception) {}
     }
 
     private fun dp(value: Int): Int = (value * density).toInt()
 
-    private inner class GeminiOrbView(context: Context) : View(context) {
-        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#F0131317")
+    private inner class EdgeDockHandleView(context: Context) : View(context) {
+        private val tabPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(175, 18, 18, 24)
             style = Paint.Style.FILL
         }
-        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(95, 138, 180, 248)
             style = Paint.Style.STROKE
-            strokeWidth = 1.5f * density
+            strokeWidth = 1.1f * density
         }
-        private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val starPath = Path()
+        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2.6f * density
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val tabRect = RectF()
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val cx = width / 2f
-            val cy = height / 2f
-            val rad = min(cx, cy) - 2f * density
-            canvas.drawCircle(cx, cy, rad, bgPaint)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val padV = 4f * density
+            val r = 10f * density
+            if (orbDockRight) {
+                tabRect.set(w - 11f * density, padV, w + r, h - padV)
+            } else {
+                tabRect.set(-r, padV, 11f * density, h - padV)
+            }
+            canvas.drawRoundRect(tabRect, r, r, tabPaint)
+            canvas.drawRoundRect(tabRect, r, r, borderPaint)
 
-            rimPaint.shader = LinearGradient(
-                cx - rad, cy - rad, cx + rad, cy + rad,
-                intArrayOf(
-                    Color.parseColor("#8AB4F8"),
-                    Color.parseColor("#38BDF8"),
-                    Color.parseColor("#2E2E38")
-                ),
-                floatArrayOf(0f, 0.35f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy, rad, rimPaint)
-
-            val r = rad * 0.56f
-            val inner = r * 0.27f
-            starPath.reset()
-            starPath.moveTo(cx, cy - r)
-            starPath.quadTo(cx + inner * 0.55f, cy - inner * 0.55f, cx + r, cy)
-            starPath.quadTo(cx + inner * 0.55f, cy + inner * 0.55f, cx, cy + r)
-            starPath.quadTo(cx - inner * 0.55f, cy + inner * 0.55f, cx - r, cy)
-            starPath.quadTo(cx - inner * 0.55f, cy - inner * 0.55f, cx, cy - r)
-            starPath.close()
-
-            starPaint.shader = LinearGradient(
-                cx - r, cy - r, cx + r, cy + r,
+            val barX = if (orbDockRight) w - 5.5f * density else 5.5f * density
+            val topY = h * 0.30f
+            val botY = h * 0.70f
+            barPaint.shader = LinearGradient(
+                barX, topY, barX, botY,
                 intArrayOf(
                     Color.parseColor("#60A5FA"),
                     Color.parseColor("#A855F7"),
                     Color.parseColor("#38BDF8")
                 ),
-                floatArrayOf(0f, 0.52f, 1f),
+                floatArrayOf(0f, 0.5f, 1f),
                 Shader.TileMode.CLAMP
             )
-            canvas.drawPath(starPath, starPaint)
+            canvas.drawLine(barX, topY, barX, botY, barPaint)
         }
     }
 
@@ -1226,7 +1255,7 @@ class GeminiCursorOverlay(
         private var swipeAngleRad = 0f
         private var swipeActive = false
         private var swipeProgress = 0f
-        private var tickDrawProgress = 0f
+        private var checkMorphProgress = 0f
 
         private var clockPhase = 0f
 
@@ -1253,6 +1282,17 @@ class GeminiCursorOverlay(
         private val checkPath = Path()
         private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val checkBadgeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#10B981")
+            style = Paint.Style.FILL
+        }
+        private val checkStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = 3.0f * density
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
         private val shapeStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 2.4f * density
@@ -1319,6 +1359,7 @@ class GeminiCursorOverlay(
             summaryLine1 = ""
             summaryLine2 = ""
             animMode = mode
+            checkMorphProgress = 0f
             if (mode != CursorAnimMode.SCROLL_DOWN && mode != CursorAnimMode.SCROLL_UP && mode != CursorAnimMode.SWIPE_HORIZ) {
                 swipeActive = false
             }
@@ -1327,31 +1368,21 @@ class GeminiCursorOverlay(
                 longPressProgress = 0f
                 starScale = 1f
             }
-            if (mode != CursorAnimMode.COMPLETED) {
-                tickDrawProgress = 0f
-            }
             invalidate()
         }
 
-        fun setSummary(summary: String) {
+        fun playCompletionCheckAndSummary(summary: String) {
+            moveAnimator?.cancel()
+            actionAnimator?.cancel()
+            flushPendingMoveCallback()
             statusText = "Tamamlandı"
-            animMode = CursorAnimMode.COMPLETED
+            animMode = CursorAnimMode.COMPLETED_CHECK
             swipeActive = false
             longPressActive = false
             longPressProgress = 0f
             starScale = 1f
-            tickDrawProgress = 0f
-
-            actionAnimator?.cancel()
-            actionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 380L
-                interpolator = DecelerateInterpolator()
-                addUpdateListener { anim ->
-                    tickDrawProgress = anim.animatedValue as Float
-                    invalidate()
-                }
-                start()
-            }
+            checkMorphProgress = 0f
+            tapEffectProgress = 0f
 
             val words = summary.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
             val maxCharsPerLine = 34
@@ -1378,7 +1409,18 @@ class GeminiCursorOverlay(
             }
             summaryLine1 = l1.toString()
             summaryLine2 = l2.toString()
-            invalidate()
+
+            actionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 560L
+                interpolator = DecelerateInterpolator(1.5f)
+                addUpdateListener { anim ->
+                    val f = anim.animatedValue as Float
+                    checkMorphProgress = f
+                    tapEffectProgress = f
+                    invalidate()
+                }
+                start()
+            }
         }
 
         fun playScan(label: String, warning: Boolean) {
@@ -1386,11 +1428,11 @@ class GeminiCursorOverlay(
             summaryLine1 = ""
             summaryLine2 = ""
             animMode = if (warning) CursorAnimMode.WARNING else CursorAnimMode.SCANNING
+            checkMorphProgress = 0f
             swipeActive = false
             longPressActive = false
             longPressProgress = 0f
             starScale = 1f
-            tickDrawProgress = 0f
             invalidate()
         }
 
@@ -1408,13 +1450,13 @@ class GeminiCursorOverlay(
             summaryLine1 = ""
             summaryLine2 = ""
             animMode = mode
+            checkMorphProgress = 0f
             if (mode != CursorAnimMode.SCROLL_DOWN && mode != CursorAnimMode.SCROLL_UP && mode != CursorAnimMode.SWIPE_HORIZ) {
                 swipeActive = false
             }
             longPressActive = false
             longPressProgress = 0f
             starScale = 1f
-            tickDrawProgress = 0f
 
             val startX = curX
             val startY = curY
@@ -1593,7 +1635,7 @@ class GeminiCursorOverlay(
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val isWarn = animMode == CursorAnimMode.WARNING
-            val isCompleted = animMode == CursorAnimMode.COMPLETED
+            val isCheckMode = animMode == CursorAnimMode.COMPLETED_CHECK
             val isScrollShape = animMode == CursorAnimMode.SCROLL_DOWN ||
                 animMode == CursorAnimMode.SCROLL_UP ||
                 animMode == CursorAnimMode.SWIPE_HORIZ
@@ -1646,12 +1688,20 @@ class GeminiCursorOverlay(
                 val f = tapEffectProgress
                 val r1 = (12f + f * 32f) * density
                 val a1 = ((1f - f) * 220).toInt().coerceIn(0, 255)
-                ripplePaint.color = Color.argb(a1, 56, 189, 248)
+                ripplePaint.color = if (isCheckMode) {
+                    Color.argb(a1, 16, 185, 129)
+                } else {
+                    Color.argb(a1, 56, 189, 248)
+                }
                 ripplePaint.strokeWidth = 2.2f * density
                 canvas.drawCircle(curX, curY, r1, ripplePaint)
 
                 val sparkAlpha = ((1f - f) * 210).toInt().coerceIn(0, 255)
-                particlePaint.color = Color.argb(sparkAlpha, 191, 219, 254)
+                particlePaint.color = if (isCheckMode) {
+                    Color.argb(sparkAlpha, 167, 243, 208)
+                } else {
+                    Color.argb(sparkAlpha, 191, 219, 254)
+                }
                 for (i in 0..3) {
                     val ang = (i * (PI / 2.0) + 0.4).toFloat()
                     val dist = (10f + f * 26f) * density
@@ -1664,17 +1714,21 @@ class GeminiCursorOverlay(
                 }
             }
 
-            val breath = if (longPressActive || isCompleted) 1f else 1f + 0.05f * sin(clockPhase)
-            val haloRadius = (if (longPressActive) 28f + 5f * longPressProgress else 23f) * density * breath
+            val breath = if (longPressActive || isCheckMode) 1f else 1f + 0.05f * sin(clockPhase)
+            val haloRadius = (if (longPressActive) 28f + 5f * longPressProgress else 24f) * density * breath
             glowPaint.shader = RadialGradient(
                 curX, curY, haloRadius,
                 intArrayOf(
-                    if (isCompleted) Color.argb(135, 52, 211, 153)
-                    else if (isWarn) Color.argb(135, 245, 158, 11)
-                    else Color.argb(120, 139, 92, 246),
-                    if (isCompleted) Color.argb(45, 16, 185, 129)
-                    else if (isWarn) Color.argb(45, 239, 68, 68)
-                    else Color.argb(45, 56, 189, 248),
+                    when {
+                        isCheckMode -> Color.argb(145, 16, 185, 129)
+                        isWarn -> Color.argb(135, 245, 158, 11)
+                        else -> Color.argb(120, 139, 92, 246)
+                    },
+                    when {
+                        isCheckMode -> Color.argb(50, 52, 211, 153)
+                        isWarn -> Color.argb(45, 239, 68, 68)
+                        else -> Color.argb(45, 56, 189, 248)
+                    },
                     Color.TRANSPARENT
                 ),
                 floatArrayOf(0f, 0.55f, 1f),
@@ -1682,38 +1736,30 @@ class GeminiCursorOverlay(
             )
             canvas.drawCircle(curX, curY, haloRadius, glowPaint)
 
-            if (isCompleted) {
-                val badgeR = 16.5f * density
-                trailPaint.color = Color.parseColor("#E6102A22")
-                canvas.drawCircle(curX, curY, badgeR, trailPaint)
+            if (isCheckMode) {
+                val badgeR = (16.5f * density) * (0.72f + 0.28f * checkMorphProgress)
+                canvas.drawCircle(curX, curY, badgeR, checkBadgeFillPaint)
+                canvas.drawCircle(curX, curY, badgeR, borderPaint)
 
-                shapeStrokePaint.shader = null
-                shapeStrokePaint.color = Color.parseColor("#34D399")
-                shapeStrokePaint.strokeWidth = 2.2f * density
-                canvas.drawCircle(curX, curY, badgeR, shapeStrokePaint)
+                val p = checkMorphProgress.coerceIn(0f, 1f)
+                val x1 = curX - 7.5f * density
+                val y1 = curY + 0.5f * density
+                val x2 = curX - 2.0f * density
+                val y2 = curY + 6.0f * density
+                val x3 = curX + 8.5f * density
+                val y3 = curY - 5.5f * density
 
-                val p1x = curX - 6.5f * density
-                val p1y = curY + 0.5f * density
-                val p2x = curX - 1.5f * density
-                val p2y = curY + 5.5f * density
-                val p3x = curX + 7.5f * density
-                val p3y = curY - 5.0f * density
-
-                val prog = tickDrawProgress.coerceIn(0f, 1f)
                 checkPath.reset()
-                if (prog <= 0.42f) {
-                    val t = prog / 0.42f
-                    checkPath.moveTo(p1x, p1y)
-                    checkPath.lineTo(p1x + (p2x - p1x) * t, p1y + (p2y - p1y) * t)
+                checkPath.moveTo(x1, y1)
+                if (p <= 0.42f) {
+                    val seg1 = p / 0.42f
+                    checkPath.lineTo(x1 + (x2 - x1) * seg1, y1 + (y2 - y1) * seg1)
                 } else {
-                    val t = (prog - 0.42f) / 0.58f
-                    checkPath.moveTo(p1x, p1y)
-                    checkPath.lineTo(p2x, p2y)
-                    checkPath.lineTo(p2x + (p3x - p2x) * t, p2y + (p3y - p2y) * t)
+                    val seg2 = (p - 0.42f) / 0.58f
+                    checkPath.lineTo(x2, y2)
+                    checkPath.lineTo(x2 + (x3 - x2) * seg2, y2 + (y3 - y2) * seg2)
                 }
-                shapeStrokePaint.color = Color.parseColor("#A7F3D0")
-                shapeStrokePaint.strokeWidth = 2.8f * density
-                canvas.drawPath(checkPath, shapeStrokePaint)
+                canvas.drawPath(checkPath, checkStrokePaint)
             } else if (isScrollShape) {
                 val wHalf = 11f * density
                 val hHalf = 18f * density
@@ -1782,7 +1828,7 @@ class GeminiCursorOverlay(
             }
 
             if (width > 0 && height > 0) {
-                if (isCompleted && summaryLine1.isNotBlank()) {
+                if ((animMode == CursorAnimMode.SUMMARY || animMode == CursorAnimMode.COMPLETED_CHECK) && summaryLine1.isNotBlank()) {
                     val line1W = summaryPaint.measureText(summaryLine1)
                     val line2W = if (summaryLine2.isNotBlank()) summaryPaint.measureText(summaryLine2) else 0f
                     val contentW = max(line1W, line2W)

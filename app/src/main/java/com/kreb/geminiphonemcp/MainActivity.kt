@@ -130,7 +130,7 @@ class MainActivity : AppCompatActivity() {
                 letterSpacing = -0.02f
             })
             addView(TextView(context).apply {
-                text = "${config.deviceName} · v1.2.1"
+                text = "${config.deviceName} · v1.4.0"
                 setTextColor(Color.parseColor("#71717A"))
                 textSize = 12f
             })
@@ -303,12 +303,12 @@ class MainActivity : AppCompatActivity() {
         val expGroup = makeGroupedSurface()
         expGroup.addView(makeSwitchRow(
             "Hızlı Gemini Barı",
-            "API anahtarsız · Resmi Gemini'ye alttan komut gönderir",
+            "Ekran kenarında ince tutamaç · Otomatik @Gemini Phone Mcp ekler",
             config.chatBubbleEnabled
         ) { checked ->
             config.chatBubbleEnabled = checked
             GeminiAccessibilityService.instance?.refreshChatBubbleState()
-            toast(if (checked) "Hızlı Gemini barı açıldı" else "Hızlı Gemini barı kapatıldı")
+            toast(if (checked) "Hızlı Gemini tutamacı açıldı" else "Hızlı Gemini tutamacı kapatıldı")
         })
         expGroup.addView(makeDivider())
         expGroup.addView(makeSwitchRow(
@@ -339,7 +339,7 @@ class MainActivity : AppCompatActivity() {
         expGroup.addView(makeDivider())
         expGroup.addView(makeActionRow(
             "İmleç Animasyonlarını Test Et",
-            "Tarama, düşünme, kaydırma, basılı tutma ve özet demosu",
+            "Tarama, dokunma, kaydırma, basılı tutma ve tik özeti demosu",
             null
         ) {
             val svc = GeminiAccessibilityService.instance

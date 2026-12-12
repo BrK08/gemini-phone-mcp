@@ -64,6 +64,8 @@ class GeminiAccessibilityService : AccessibilityService() {
     private var currentForegroundPkg: String = ""
     @Volatile
     private var lastNonGeminiPkg: String = ""
+    @Volatile
+    private var lastTaskSummary: String = ""
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -77,13 +79,13 @@ class GeminiAccessibilityService : AccessibilityService() {
             notifyState("stopped_by_killswitch")
         }
 
-        overlay.isMcpPrefixEnabled = { true }
+        overlay.isMcpPrefixEnabled = { config.autoMcpTagEnabled }
         overlay.onToggleMcpPrefix = { enabled -> config.autoMcpTagEnabled = enabled }
         overlay.onLaunchNativeGeminiVoice = { launchNativeGeminiOverlay() }
         overlay.onRunQuickDemo = { runVisualDemo() }
-        overlay.onSendToOfficialGemini = { prompt, _ ->
+        overlay.onSendToOfficialGemini = { prompt, prependMcp ->
             scope.launch {
-                relayPromptToOfficialGemini(prompt, prependMcp = true)
+                relayPromptToOfficialGemini(prompt, prependMcp)
             }
         }
 
@@ -108,9 +110,20 @@ class GeminiAccessibilityService : AccessibilityService() {
             val nodeText = event.text?.joinToString(" ")?.lowercase().orEmpty()
             val descText = event.contentDescription?.toString()?.lowercase().orEmpty()
             val combined = "$nodeText $descText"
-            if (combined.contains("izin ver") || combined.contains("allow")) {
+            val isDenyBtn = combined.contains("izin verme") ||
+                combined.contains("reddet") ||
+                combined.contains("don't allow") ||
+                combined.contains("deny")
+            val isAllowBtn = !isDenyBtn && (
+                combined.contains("izin ver") ||
+                combined.contains("allow") ||
+                combined.contains("her zaman") ||
+                combined.contains("bir defalık") ||
+                combined.contains("bir defalik")
+            )
+            if (isAllowBtn) {
                 scope.launch {
-                    delay(320L)
+                    delay(340L)
                     returnToPreviousAppIfNeeded()
                 }
             }
@@ -162,6 +175,7 @@ class GeminiAccessibilityService : AccessibilityService() {
 
     fun openQuickGeminiBar() {
         if (!::overlay.isInitialized) return
+        overlay.showChatBubble()
         overlay.openQuickBar()
     }
 
@@ -230,11 +244,11 @@ class GeminiAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun relayPromptToOfficialGemini(rawPrompt: String, prependMcp: Boolean) {
-        val trimmed = rawPrompt.trim()
-        val finalPrompt = if (prependMcp && !trimmed.startsWith("@Gemini Phone Mcp", ignoreCase = true)) {
-            "@Gemini Phone Mcp $trimmed"
+        val cleanRaw = rawPrompt.trim()
+        val finalPrompt = if (cleanRaw.startsWith("@Gemini Phone Mcp", ignoreCase = true)) {
+            cleanRaw
         } else {
-            trimmed
+            "@Gemini Phone Mcp $cleanRaw"
         }
 
         try {
@@ -430,7 +444,7 @@ class GeminiAccessibilityService : AccessibilityService() {
             overlay.playTyping(w * 0.46f, h * 0.58f, "Metin yazılıyor")
             delay(1100)
 
-            overlay.showTaskSummary("Demo tamamlandı: Tarama, dokunma, kaydırma ve tik animasyonu test edildi.")
+            overlay.showTaskSummary("Demo tamamlandı: Tarama, dokunma, kaydırma ve basılı tutma test edildi.")
         }
     }
 
@@ -502,7 +516,10 @@ class GeminiAccessibilityService : AccessibilityService() {
 
         return when (cmd) {
             "show_summary" -> {
-                val summaryText = args.optString("text", "Görev tamamlandı.")
+                val summaryText = args.optString("text", "").ifBlank {
+                    lastTaskSummary.ifBlank { "Görev tamamlandı." }
+                }
+                lastTaskSummary = summaryText
                 overlay.showTaskSummary(summaryText)
                 JSONObject().apply { put("ok", true); put("action", "show_summary") }
             }
@@ -557,6 +574,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                 overlay.playTapAndAwaitArrival(x, y, label)
                 val ok = performTapGesture(x, y, 70L)
                 delay(220)
+                lastTaskSummary = effectiveLabel
                 overlay.enterThinking()
                 JSONObject().apply {
                     put("ok", ok)
@@ -587,6 +605,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                 overlay.playLongPressAndAwaitArrival(x, y, durationMs, label)
                 val ok = performTapGesture(x, y, durationMs)
                 delay(260)
+                lastTaskSummary = label
                 overlay.enterThinking()
                 JSONObject().apply { put("ok", ok); put("action", "long_press") }
             }
@@ -621,6 +640,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                 overlay.playSwipeAndAwaitArrival(x1, y1, x2, y2, durationMs, label)
                 val ok = performSwipeGesture(x1, y1, x2, y2, durationMs)
                 delay(240)
+                lastTaskSummary = label
                 overlay.enterThinking()
                 JSONObject().apply { put("ok", ok); put("action", "swipe") }
             }
@@ -656,6 +676,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                 delay(220)
                 val ok = performUnicodeInput(text, clearFirst, submit, tx, ty)
                 delay(220)
+                lastTaskSummary = "\"$preview\" yazıldı."
                 overlay.enterThinking()
                 JSONObject().apply { put("ok", ok); put("action", "type_text") }
             }
@@ -685,6 +706,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                 }
                 val ok = performGlobalAction(globalAction)
                 delay(300)
+                lastTaskSummary = "Sistem tuşu ($key) uygulandı."
                 overlay.enterThinking()
                 JSONObject().apply { put("ok", ok); put("key", key) }
             }
@@ -740,6 +762,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                     delay(800)
                 }
 
+                lastTaskSummary = "${match.second} açıldı."
                 overlay.enterThinking()
                 JSONObject().apply {
                     put("ok", true)
@@ -816,7 +839,6 @@ class GeminiAccessibilityService : AccessibilityService() {
 
     private data class PermissionCheckResult(val allowed: Boolean, val reason: String = "")
 
-    // Onay gerektiren kritik/korumali aksiyonlarda onayi dogrudan izin verir; reddedilmis gibi davranmaz
     private suspend fun checkPermissionAndPrompt(
         actionType: String,
         targetX: Float,
@@ -829,23 +851,30 @@ class GeminiAccessibilityService : AccessibilityService() {
         val mode = config.permissionMode
         val isDangerous = config.isDangerousLabel(actionLabel)
 
-        if (isProtected && mode != PermissionMode.FULL_AUTO && !config.hasTempAllow(activePkg)) {
-            val decision = overlay.requestOnCursorApproval(
-                targetX = targetX,
-                targetY = targetY,
-                title = "Bankacılık / Korumalı Uygulama",
-                message = "Gemini şu işlemi yapmak istiyor: $actionLabel",
-                isBankingOrProtected = true,
-                allowTempOption = true
-            )
-            if (decision == ApprovalDecision.ALLOW_5_MIN) {
-                config.grantTempAllow(activePkg)
+        if (isProtected) {
+            if (mode == PermissionMode.RESTRICTIVE || !config.hasTempAllow(activePkg)) {
+                val decision = overlay.requestOnCursorApproval(
+                    targetX = targetX,
+                    targetY = targetY,
+                    title = "Bankacılık / Korumalı Uygulama",
+                    message = "Gemini şu işlemi yapmak istiyor: $actionLabel",
+                    isBankingOrProtected = true,
+                    allowTempOption = (mode != PermissionMode.RESTRICTIVE)
+                )
+                return when (decision) {
+                    ApprovalDecision.ALLOW_ONCE -> PermissionCheckResult(true)
+                    ApprovalDecision.ALLOW_5_MIN -> {
+                        config.grantTempAllow(activePkg)
+                        PermissionCheckResult(true)
+                    }
+                    ApprovalDecision.DENY -> PermissionCheckResult(false, "Kullanıcı korumalı uygulama işlemine izin vermedi.")
+                }
             }
             return PermissionCheckResult(true)
         }
 
-        if (isSettings && mode == PermissionMode.RESTRICTIVE) {
-            overlay.requestOnCursorApproval(
+        if (isSettings) {
+            val decision = overlay.requestOnCursorApproval(
                 targetX = targetX,
                 targetY = targetY,
                 title = "Sistem Ayarları Onayı",
@@ -853,11 +882,15 @@ class GeminiAccessibilityService : AccessibilityService() {
                 isBankingOrProtected = true,
                 allowTempOption = false
             )
-            return PermissionCheckResult(true)
+            return if (decision == ApprovalDecision.DENY) {
+                PermissionCheckResult(false, "Kullanıcı sistem ayarları işlemine izin vermedi.")
+            } else {
+                PermissionCheckResult(true)
+            }
         }
 
-        if (mode == PermissionMode.RESTRICTIVE && (actionType == "type_text" || isDangerous)) {
-            overlay.requestOnCursorApproval(
+        if (mode == PermissionMode.RESTRICTIVE) {
+            val decision = overlay.requestOnCursorApproval(
                 targetX = targetX,
                 targetY = targetY,
                 title = "Kısıtlayıcı Mod Onayı",
@@ -865,7 +898,27 @@ class GeminiAccessibilityService : AccessibilityService() {
                 isBankingOrProtected = false,
                 allowTempOption = false
             )
-            return PermissionCheckResult(true)
+            return if (decision == ApprovalDecision.DENY) {
+                PermissionCheckResult(false, "Kullanıcı işlemi reddetti (Kısıtlayıcı mod).")
+            } else {
+                PermissionCheckResult(true)
+            }
+        }
+
+        if (mode == PermissionMode.SEMI_AUTO && (actionType == "type_text" || isDangerous)) {
+            val decision = overlay.requestOnCursorApproval(
+                targetX = targetX,
+                targetY = targetY,
+                title = "Yarı Otomatik Onay",
+                message = actionLabel,
+                isBankingOrProtected = isDangerous,
+                allowTempOption = false
+            )
+            return if (decision == ApprovalDecision.DENY) {
+                PermissionCheckResult(false, "Kullanıcı işlemi reddetti (Yarı otomatik mod).")
+            } else {
+                PermissionCheckResult(true)
+            }
         }
 
         return PermissionCheckResult(true)

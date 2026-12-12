@@ -11,19 +11,19 @@ enum class PermissionMode(val wireName: String, val shortTr: String, val titleTr
         "full_auto",
         "Tam",
         "Tam Otomatik",
-        "Tüm işlemleri onay beklemeden direkt uygular."
+        "Normal işlemleri direkt uygular; bankacılık ve sistem ayarlarında yine imleç üstü onay ister."
     ),
     SEMI_AUTO(
         "semi_auto",
         "Yarı",
         "Yarı Otomatik",
-        "Gezinme ve normal tıklamalar serbest; yalnızca kritik aksiyonlarda kontrol eder."
+        "Gezinme ve normal tıklamalar serbest; yazı yazma, gönder/sil ve bankacılıkta onay ister."
     ),
     RESTRICTIVE(
         "restrictive",
         "Sıkı",
         "Kısıtlayıcı",
-        "Her tıklama, kaydırma, yazı ve uygulama açılışında onay ister."
+        "Her tıklama, kaydırma, yazı ve uygulama açılışında onay ister; bankacılık ekstra korumalıdır."
     );
 
     companion object {
@@ -149,16 +149,14 @@ class SecurityConfig(context: Context) {
         get() = prefs.getBoolean("remote_enabled", true)
         set(value) = prefs.edit().putBoolean("remote_enabled", value).apply()
 
-    // Varsayilan olarak rahatsiz edici yuvarlak ikon kapali; kullanici acarsa aktif olur
     var chatBubbleEnabled: Boolean
-        get() = prefs.getBoolean("chat_bubble_enabled", false)
+        get() = prefs.getBoolean("chat_bubble_enabled", true)
         set(value) = prefs.edit().putBoolean("chat_bubble_enabled", value).apply()
 
     var visualAppTapEnabled: Boolean
         get() = prefs.getBoolean("visual_app_tap_enabled", true)
         set(value) = prefs.edit().putBoolean("visual_app_tap_enabled", value).apply()
 
-    // Balon / bar gonderimlerinde her metnin basina otomatik @Gemini Phone Mcp eklenir
     var autoMcpTagEnabled: Boolean
         get() = prefs.getBoolean("auto_mcp_tag_enabled", true)
         set(value) = prefs.edit().putBoolean("auto_mcp_tag_enabled", value).apply()

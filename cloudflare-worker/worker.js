@@ -1,10 +1,53 @@
 import { DurableObject } from "cloudflare:workers";
 
 const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const SERVER_INFO = { name: "gemini-phone-mcp", version: "1.3.1" };
-const RETRYABLE_CMDS = new Set(["get_device_status", "get_screen_elements", "wait_seconds", "phone_read"]);
+const SERVER_INFO = { name: "gemini-phone-mcp", version: "1.4.0" };
+const RETRYABLE_CMDS = new Set(["get_device_status", "get_screen_elements", "wait_seconds", "phone_read", "phone_batch"]);
 
 const TOOLS = [
+  {
+    name: "phone_batch",
+    description: "Execute a sequence of multiple phone actions and reads in ONE single tool call to avoid per-step round-trip limits (e.g. open app -> wait -> read screen, or tap search -> type text -> wait -> read screen, or swipe -> wait -> read screen). Always finish multi-step tasks with a show_summary step.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        steps: {
+          type: "array",
+          description: "Ordered list of steps to run sequentially on the phone (up to 15 steps per call).",
+          items: {
+            type: "object",
+            properties: {
+              action: {
+                type: "string",
+                enum: ["tap", "long_press", "swipe", "type_text", "press_system_key", "open_app", "wait", "read_screen", "read_status", "show_summary"],
+                description: "Step operation."
+              },
+              x: { type: "number" },
+              y: { type: "number" },
+              x1: { type: "number" },
+              y1: { type: "number" },
+              x2: { type: "number" },
+              y2: { type: "number" },
+              duration_ms: { type: "number" },
+              seconds: { type: "number" },
+              text: { type: "string" },
+              clear_first: { type: "boolean" },
+              submit: { type: "boolean" },
+              key: { type: "string", enum: ["back", "home", "recents", "notifications", "quick_settings"] },
+              query: { type: "string" },
+              visual_tap: { type: "boolean" },
+              include_non_interactive: { type: "boolean" },
+              label: { type: "string" }
+            },
+            required: ["action"],
+            additionalProperties: false
+          }
+        }
+      },
+      required: ["steps"],
+      additionalProperties: false
+    }
+  },
   {
     name: "phone_read",
     description: "Read device status, read visible UI elements on the screen (with passwords, IBAN, card numbers, TCKN, and OTP masked on-device), or wait briefly and read the updated screen.",
@@ -30,7 +73,7 @@ const TOOLS = [
   },
   {
     name: "phone_act",
-    description: "Perform a screen or device action with the Gemini cursor: tap, long_press, swipe, type_text, press_system_key, open_app, or show_summary (display a short max-2-line completion summary on the phone).",
+    description: "Perform a single screen or device action with the Gemini cursor: tap, long_press, swipe, type_text, press_system_key, open_app, or show_summary (REQUIRED at the end of every completed task to show a max-2-line completion summary + checkmark on the phone).",
     inputSchema: {
       type: "object",
       properties: {
@@ -39,155 +82,22 @@ const TOOLS = [
           enum: ["tap", "long_press", "swipe", "type_text", "press_system_key", "open_app", "show_summary"],
           description: "Action to execute."
         },
-        x: { type: "number", description: "Target X coordinate for tap, long_press, or type_text." },
-        y: { type: "number", description: "Target Y coordinate for tap, long_press, or type_text." },
-        x1: { type: "number", description: "Swipe start X." },
-        y1: { type: "number", description: "Swipe start Y." },
-        x2: { type: "number", description: "Swipe end X." },
-        y2: { type: "number", description: "Swipe end Y." },
-        duration_ms: { type: "number", description: "Duration in ms for swipe or long_press." },
-        text: { type: "string", description: "Text to type (for type_text) or concise summary text (for show_summary)." },
-        clear_first: { type: "boolean", description: "Replace existing field text before typing. Default true." },
-        submit: { type: "boolean", description: "Press IME enter after typing. Default false." },
-        key: {
-          type: "string",
-          enum: ["back", "home", "recents", "notifications", "quick_settings"],
-          description: "System key for press_system_key."
-        },
-        query: { type: "string", description: "App name or package name for open_app." },
-        visual_tap: { type: "boolean", description: "Visibly tap icon on home screen when found. Default true." },
-        label: { type: "string", description: "Short label shown on cursor badge." }
-      },
-      required: ["action"],
-      additionalProperties: false
-    }
-  },
-  {
-    name: "get_device_status",
-    description: "Check whether the Android phone is online, its screen dimensions, active foreground package, permission mode, and privacy shield state.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false }
-  },
-  {
-    name: "get_screen_elements",
-    description: "Read the current Android screen UI accessibility tree as compact JSON with center coordinates.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        include_non_interactive: { type: "boolean", description: "Include static readable text labels. Default true." }
-      },
-      additionalProperties: false
-    }
-  },
-  {
-    name: "tap",
-    description: "Move the Gemini cursor smoothly to (x, y) and tap.",
-    inputSchema: {
-      type: "object",
-      properties: {
         x: { type: "number" },
         y: { type: "number" },
-        label: { type: "string" }
-      },
-      required: ["x", "y"],
-      additionalProperties: false
-    }
-  },
-  {
-    name: "long_press",
-    description: "Move the Gemini cursor to (x, y) and hold for duration_ms milliseconds.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        x: { type: "number" },
-        y: { type: "number" },
-        duration_ms: { type: "number" },
-        label: { type: "string" }
-      },
-      required: ["x", "y"],
-      additionalProperties: false
-    }
-  },
-  {
-    name: "swipe",
-    description: "Drag or scroll from (x1, y1) to (x2, y2) with visible cursor animation.",
-    inputSchema: {
-      type: "object",
-      properties: {
         x1: { type: "number" },
         y1: { type: "number" },
         x2: { type: "number" },
         y2: { type: "number" },
         duration_ms: { type: "number" },
-        label: { type: "string" }
-      },
-      required: ["x1", "y1", "x2", "y2"],
-      additionalProperties: false
-    }
-  },
-  {
-    name: "type_text",
-    description: "Enter Unicode text (including Turkish characters) into the focused input field, or tap (x, y) first and then type.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        text: { type: "string" },
-        x: { type: "number" },
-        y: { type: "number" },
+        text: { type: "string", description: "Text to type (for type_text) or concise max-2-line summary (for show_summary)." },
         clear_first: { type: "boolean" },
         submit: { type: "boolean" },
+        key: { type: "string", enum: ["back", "home", "recents", "notifications", "quick_settings"] },
+        query: { type: "string" },
+        visual_tap: { type: "boolean" },
         label: { type: "string" }
       },
-      required: ["text"],
-      additionalProperties: false
-    }
-  },
-  {
-    name: "press_system_key",
-    description: "Trigger an Android system navigation action: back, home, recents, notifications, or quick_settings.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        key: { type: "string", enum: ["back", "home", "recents", "notifications", "quick_settings"] }
-      },
-      required: ["key"],
-      additionalProperties: false
-    }
-  },
-  {
-    name: "open_app",
-    description: "Open an installed Android app by name or package.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        query: { type: "string" },
-        visual_tap: { type: "boolean" }
-      },
-      required: ["query"],
-      additionalProperties: false
-    }
-  },
-  {
-    name: "wait_seconds",
-    description: "Pause briefly (1 to 5 seconds) to let a screen or animation finish loading.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        seconds: { type: "number" },
-        return_screen: { type: "boolean" }
-      },
-      required: ["seconds"],
-      additionalProperties: false
-    }
-  },
-  {
-    name: "show_summary",
-    description: "Show a concise max-2-line summary on the phone screen when a task finishes.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        text: { type: "string" }
-      },
-      required: ["text"],
+      required: ["action"],
       additionalProperties: false
     }
   }
@@ -680,6 +590,55 @@ export class PhoneRoom extends DurableObject {
     }
   }
 
+  async sendOneCommand(cmd, args, timeoutMs = 28000) {
+    const ws = this.getActiveSocket() || await this.waitForSocket(3500);
+    if (!ws) {
+      return {
+        ok: false,
+        error: "Telefon şu an bağlı değil. Android uygulamasından Gemini Kontrol servisini aktif edin."
+      };
+    }
+    const reqId = crypto.randomUUID();
+    const clampedTimeout = Math.min(Math.max(Number(timeoutMs || 28000), 3000), 29000);
+
+    const responsePromise = new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(reqId);
+        resolve({
+          ok: false,
+          error: "Cihazdan yanıt zaman aşımına uğradı (onay verilmedi veya bağlantı koptu)."
+        });
+      }, clampedTimeout);
+      this.pending.set(reqId, {
+        resolve,
+        timer,
+        ws,
+        cmd,
+        args: args || {},
+        retried: false
+      });
+    });
+
+    try {
+      ws.send(JSON.stringify({
+        type: "cmd",
+        reqId,
+        cmd,
+        args: args || {},
+        ts: Date.now()
+      }));
+    } catch {
+      const entry = this.pending.get(reqId);
+      if (entry) {
+        clearTimeout(entry.timer);
+        this.pending.delete(reqId);
+      }
+      return { ok: false, error: "Telefon bağlantısı kesildi, lütfen uygulamadan tekrar bağlanın." };
+    }
+
+    return await responsePromise;
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
 
@@ -701,53 +660,38 @@ export class PhoneRoom extends DurableObject {
     }
 
     if (url.pathname === "/command") {
-      const ws = this.getActiveSocket() || await this.waitForSocket(3500);
-      if (!ws) {
+      const payload = await request.json();
+      if (payload.cmd === "phone_batch") {
+        const steps = Array.isArray(payload.args?.steps) ? payload.args.steps.slice(0, 15) : [];
+        if (steps.length === 0) {
+          return jsonResponse({ ok: false, error: "steps dizisi boş." }, 200);
+        }
+        const results = [];
+        let lastScreen = null;
+        for (let i = 0; i < steps.length; i++) {
+          const norm = normalizeBatchStep(steps[i]);
+          const res = await this.sendOneCommand(norm.cmd, norm.args, 24000);
+          results.push({ step: i + 1, action: norm.cmd, ok: res.ok !== false, error: res.error });
+          if (res.elements) lastScreen = res;
+          if (res.ok === false) {
+            return jsonResponse({
+              ok: false,
+              failed_step: i + 1,
+              error: res.error || "Adım başarısız oldu.",
+              completed_steps: results,
+              last_screen: lastScreen
+            }, 200);
+          }
+        }
         return jsonResponse({
-          ok: false,
-          error: "Telefon şu an bağlı değil. Android uygulamasından Gemini Kontrol servisini aktif edin."
+          ok: true,
+          executed_count: results.length,
+          steps: results,
+          last_screen: lastScreen
         }, 200);
       }
-      const payload = await request.json();
-      const reqId = crypto.randomUUID();
-      const timeoutMs = Math.min(Math.max(Number(payload.timeoutMs || 28000), 3000), 29000);
 
-      const responsePromise = new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          this.pending.delete(reqId);
-          resolve({
-            ok: false,
-            error: "Cihazdan yanıt zaman aşımına uğradı (onay verilmedi veya bağlantı koptu)."
-          });
-        }, timeoutMs);
-        this.pending.set(reqId, {
-          resolve,
-          timer,
-          ws,
-          cmd: payload.cmd,
-          args: payload.args || {},
-          retried: false
-        });
-      });
-
-      try {
-        ws.send(JSON.stringify({
-          type: "cmd",
-          reqId,
-          cmd: payload.cmd,
-          args: payload.args || {},
-          ts: Date.now()
-        }));
-      } catch {
-        const entry = this.pending.get(reqId);
-        if (entry) {
-          clearTimeout(entry.timer);
-          this.pending.delete(reqId);
-        }
-        return jsonResponse({ ok: false, error: "Telefon bağlantısı kesildi, lütfen uygulamadan tekrar bağlanın." }, 200);
-      }
-
-      const result = await responsePromise;
+      const result = await this.sendOneCommand(payload.cmd, payload.args || {}, payload.timeoutMs || 28000);
       return jsonResponse(result, 200);
     }
 
@@ -810,8 +754,26 @@ export class PhoneRoom extends DurableObject {
   }
 }
 
+function normalizeBatchStep(step) {
+  const s = step && typeof step === "object" ? step : {};
+  const act = String(s.action || "").toLowerCase();
+  if (act === "read_screen") {
+    return { cmd: "get_screen_elements", args: { include_non_interactive: s.include_non_interactive ?? true } };
+  }
+  if (act === "read_status") {
+    return { cmd: "get_device_status", args: {} };
+  }
+  if (act === "wait") {
+    return { cmd: "wait_seconds", args: { seconds: s.seconds ?? 1.5, return_screen: true } };
+  }
+  return normalizeUnifiedTool("phone_act", s);
+}
+
 function normalizeUnifiedTool(toolName, rawArgs) {
   const args = rawArgs && typeof rawArgs === "object" ? { ...rawArgs } : {};
+  if (toolName === "phone_batch") {
+    return { cmd: "phone_batch", args };
+  }
   if (toolName === "phone_read") {
     const mode = String(args.mode || "screen").toLowerCase();
     if (mode === "status") {
@@ -1148,7 +1110,8 @@ export default {
       if (rpc.method === "tools/call") {
         const toolName = rpc.params?.name;
         const toolArgs = rpc.params?.arguments || {};
-        if (!TOOLS.some(t => t.name === toolName)) {
+        const known = new Set(["phone_batch", "phone_read", "phone_act", "get_device_status", "get_screen_elements", "tap", "long_press", "swipe", "type_text", "press_system_key", "open_app", "wait_seconds", "show_summary"]);
+        if (!known.has(toolName)) {
           return jsonResponse({
             jsonrpc: "2.0",
             id: rpc.id,

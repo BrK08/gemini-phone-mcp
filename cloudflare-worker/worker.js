@@ -1,25 +1,24 @@
 import { DurableObject } from "cloudflare:workers";
 
 const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const SERVER_INFO = { name: "gemini-phone-mcp", version: "1.4.0" };
-const RETRYABLE_CMDS = new Set(["get_device_status", "get_screen_elements", "wait_seconds", "phone_read", "phone_batch"]);
+const SERVER_INFO = { name: "gemini-phone-mcp", version: "1.8.0" };
 
 const TOOLS = [
   {
     name: "phone_batch",
-    description: "Execute a sequence of multiple phone actions and reads in ONE single tool call to avoid per-step round-trip limits (e.g. open app -> wait -> read screen, or tap search -> type text -> wait -> read screen, or swipe -> wait -> read screen). Always finish multi-step tasks with a show_summary step.",
+    description: "MEGA-CHAIN RUNNER: Execute up to 120 phone actions, volume adjustments, screen reads, or find_and_tap loops in ONE single tool call so massive multi-app chains finish in a single turn without hitting per-turn quotas. Always include a show_summary step at the end.",
     inputSchema: {
       type: "object",
       properties: {
         steps: {
           type: "array",
-          description: "Ordered list of steps to run sequentially on the phone (up to 15 steps per call).",
+          description: "Ordered list of steps to run sequentially on the phone (up to 120 steps per call).",
           items: {
             type: "object",
             properties: {
               action: {
                 type: "string",
-                enum: ["tap", "long_press", "swipe", "type_text", "press_system_key", "open_app", "wait", "read_screen", "read_status", "show_summary"],
+                enum: ["tap", "long_press", "swipe", "type_text", "press_system_key", "open_app", "set_volume", "find_and_tap", "wait", "read_screen", "read_status", "show_summary"],
                 description: "Step operation."
               },
               x: { type: "number" },
@@ -31,12 +30,18 @@ const TOOLS = [
               duration_ms: { type: "number" },
               seconds: { type: "number" },
               text: { type: "string" },
+              target_text: { type: "string", description: "Target text or content description to search for and tap (used with find_and_tap)." },
+              max_swipes: { type: "number", description: "Max scroll attempts when searching for target_text (default 6)." },
+              scroll_dir: { type: "string", enum: ["down", "up", "left", "right"], description: "Scroll direction if target_text is not immediately visible (default 'down')." },
               clear_first: { type: "boolean" },
               submit: { type: "boolean" },
               key: { type: "string", enum: ["back", "home", "recents", "notifications", "quick_settings"] },
               query: { type: "string" },
               visual_tap: { type: "boolean" },
               include_non_interactive: { type: "boolean" },
+              volume_percent: { type: "number", description: "Target volume 0 to 100." },
+              stream: { type: "string", enum: ["media", "ring", "notification", "alarm", "call"], description: "Audio stream. Default: media." },
+              direction: { type: "string", enum: ["up", "down", "mute"], description: "Relative volume adjustment if volume_percent is omitted." },
               label: { type: "string" }
             },
             required: ["action"],
@@ -50,14 +55,14 @@ const TOOLS = [
   },
   {
     name: "phone_read",
-    description: "Read device status, read visible UI elements on the screen (with passwords, IBAN, card numbers, TCKN, and OTP masked on-device), or wait briefly and read the updated screen.",
+    description: "Read device status (including current media/ring volume levels), read visible UI elements on the screen (with passwords, IBAN, card numbers, TCKN, and OTP masked on-device), or wait briefly and read the updated screen.",
     inputSchema: {
       type: "object",
       properties: {
         mode: {
           type: "string",
           enum: ["status", "screen", "wait"],
-          description: "status: device/foreground info; screen: UI elements with coordinates; wait: pause then read screen. Default: screen."
+          description: "status: device/foreground/volume info; screen: UI elements with coordinates; wait: pause then read screen. Default: screen."
         },
         include_non_interactive: {
           type: "boolean",
@@ -73,13 +78,13 @@ const TOOLS = [
   },
   {
     name: "phone_act",
-    description: "Perform a single screen or device action with the Gemini cursor: tap, long_press, swipe, type_text, press_system_key, open_app, or show_summary (REQUIRED at the end of every completed task to show a max-2-line completion summary + checkmark on the phone).",
+    description: "Perform a single screen, volume, target-search tap, or device action with the Gemini cursor: tap, long_press, swipe, type_text (types character-by-character naturally), press_system_key, open_app, set_volume (0-100 or up/down/mute), find_and_tap, or show_summary.",
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["tap", "long_press", "swipe", "type_text", "press_system_key", "open_app", "show_summary"],
+          enum: ["tap", "long_press", "swipe", "type_text", "press_system_key", "open_app", "set_volume", "find_and_tap", "show_summary"],
           description: "Action to execute."
         },
         x: { type: "number" },
@@ -89,12 +94,18 @@ const TOOLS = [
         x2: { type: "number" },
         y2: { type: "number" },
         duration_ms: { type: "number" },
-        text: { type: "string", description: "Text to type (for type_text) or concise max-2-line summary (for show_summary)." },
+        text: { type: "string", description: "Text to type character-by-character (for type_text) or concise max-2-line summary (for show_summary)." },
+        target_text: { type: "string", description: "Target text or content description to find and tap (for find_and_tap)." },
+        max_swipes: { type: "number", description: "Max scroll attempts when searching for target_text (default 6)." },
+        scroll_dir: { type: "string", enum: ["down", "up", "left", "right"] },
         clear_first: { type: "boolean" },
         submit: { type: "boolean" },
         key: { type: "string", enum: ["back", "home", "recents", "notifications", "quick_settings"] },
         query: { type: "string" },
         visual_tap: { type: "boolean" },
+        volume_percent: { type: "number", description: "Target volume 0 to 100." },
+        stream: { type: "string", enum: ["media", "ring", "notification", "alarm", "call"] },
+        direction: { type: "string", enum: ["up", "down", "mute"] },
         label: { type: "string" }
       },
       required: ["action"],
@@ -215,11 +226,11 @@ function renderAuthorizeHtml({ clientName, params, errorMsg = "" }) {
     .join("\n");
 
   return `<!DOCTYPE html>
-<html lang="tr">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Gemini Phone MCP — Cihaz Yetkilendirme</title>
+  <title>Gemini Phone MCP — Device Pairing</title>
   <style>
     :root { --bg:#0b0f17; --card:#121826; --border:#232d42; --text:#eef2ff; --muted:#94a3b8; --accent1:#4f8cff; --accent2:#a855f7; }
     * { box-sizing: border-box; }
@@ -250,22 +261,22 @@ function renderAuthorizeHtml({ clientName, params, errorMsg = "" }) {
       </div>
       <div>
         <h1>Gemini Phone MCP</h1>
-        <p class="sub">İzole Cihaz Eşleştirme (OAuth 2.1)</p>
+        <p class="sub">Isolated Device Pairing (OAuth 2.1)</p>
       </div>
     </div>
     <div class="client-pill">
-      <span>İstemci: ${escapeHtml(clientName || "Gemini MCP")}</span>
+      <span>Client: ${escapeHtml(clientName || "Gemini MCP")}</span>
     </div>
     <form method="POST" action="/authorize">
       ${hiddenInputs}
-      <label for="pairing_code">Android uygulamasındaki 8 haneli eşleştirme kodunu girin</label>
+      <label for="pairing_code">Enter the 8-character pairing code from the Android app</label>
       <input id="pairing_code" name="pairing_code" type="text" placeholder="XXXX-XXXX" maxlength="9" autocomplete="one-time-code" required autofocus>
       ${errorMsg ? `<div class="error"><span>${escapeHtml(errorMsg)}</span></div>` : ""}
-      <button type="submit">Cihazı Güvenle Bağla</button>
+      <button type="submit">Connect Device Securely</button>
     </form>
     <div class="perms">
-      <div class="perm-row"><span>Oturum yalnızca bu kodun üretildiği tek cihaza bağlanır; başka kullanıcılarla izoledir.</span></div>
-      <div class="perm-row"><span>Şifreler, kartlar, IBAN, TCKN ve bankacılık onayları doğrudan telefonunuzda korunur; sunucuda ekran verisi saklanmaz.</span></div>
+      <div class="perm-row"><span>Session is strictly isolated to the single device that generated this code.</span></div>
+      <div class="perm-row"><span>Passwords, cards, IBAN, TCKN, and banking approvals stay protected on-device; no screen data is stored on the relay.</span></div>
     </div>
   </div>
 </body>
@@ -432,7 +443,7 @@ export class AuthStore extends DurableObject {
       const formatted = normalized.length === 8 ? normalized.slice(0, 4) + "-" + normalized.slice(4) : String(body.pairing_code || "").trim().toUpperCase();
       const rows = this.sql.exec("SELECT device_id, expires_at FROM pairing_codes WHERE code = ?", formatted).toArray();
       if (rows.length === 0 || rows[0].expires_at < Date.now()) {
-        return jsonResponse({ ok: false, error: "Kod geçersiz veya süresi dolmuş. Uygulamadan yeni kod oluşturun." }, 400);
+        return jsonResponse({ ok: false, error: "Invalid or expired pairing code. Generate a new one in the app." }, 400);
       }
       const deviceId = rows[0].device_id;
       this.sql.exec("DELETE FROM pairing_codes WHERE code = ?", formatted);
@@ -557,7 +568,7 @@ export class PhoneRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.pending = new Map();
-    this.connectWaiters = [];
+    this.sessionGeneration = 0;
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
@@ -568,34 +579,24 @@ export class PhoneRoom extends DurableObject {
     return sockets.length > 0 ? sockets[sockets.length - 1] : null;
   }
 
-  waitForSocket(timeoutMs = 3500) {
-    const existing = this.getActiveSocket();
-    if (existing) return Promise.resolve(existing);
-    return new Promise((resolve) => {
-      const waiter = { resolve, timer: null };
-      waiter.timer = setTimeout(() => {
-        const idx = this.connectWaiters.indexOf(waiter);
-        if (idx !== -1) this.connectWaiters.splice(idx, 1);
-        resolve(this.getActiveSocket());
-      }, timeoutMs);
-      this.connectWaiters.push(waiter);
-    });
-  }
-
-  notifyConnectWaiters(ws) {
-    while (this.connectWaiters.length > 0) {
-      const w = this.connectWaiters.shift();
-      clearTimeout(w.timer);
-      w.resolve(ws);
+  abortAllPending(reason = "Connection closed; active task aborted.") {
+    this.sessionGeneration++;
+    for (const [reqId, entry] of Array.from(this.pending.entries())) {
+      clearTimeout(entry.timer);
+      this.pending.delete(reqId);
+      entry.resolve({ ok: false, aborted_by_user: true, error: reason });
     }
   }
 
-  async sendOneCommand(cmd, args, timeoutMs = 28000) {
-    const ws = this.getActiveSocket() || await this.waitForSocket(3500);
+  async sendOneCommand(cmd, args, timeoutMs = 28000, expectedGen = null) {
+    if (expectedGen !== null && this.sessionGeneration !== expectedGen) {
+      return { ok: false, aborted_by_user: true, error: "Task aborted by user." };
+    }
+    const ws = this.getActiveSocket();
     if (!ws) {
       return {
         ok: false,
-        error: "Telefon şu an bağlı değil. Android uygulamasından Gemini Kontrol servisini aktif edin."
+        error: "Phone is not connected. Open Gemini Phone MCP on Android and tap Connect."
       };
     }
     const reqId = crypto.randomUUID();
@@ -606,7 +607,7 @@ export class PhoneRoom extends DurableObject {
         this.pending.delete(reqId);
         resolve({
           ok: false,
-          error: "Cihazdan yanıt zaman aşımına uğradı (onay verilmedi veya bağlantı koptu)."
+          error: "Device response timed out."
         });
       }, clampedTimeout);
       this.pending.set(reqId, {
@@ -614,8 +615,7 @@ export class PhoneRoom extends DurableObject {
         timer,
         ws,
         cmd,
-        args: args || {},
-        retried: false
+        args: args || {}
       });
     });
 
@@ -633,7 +633,7 @@ export class PhoneRoom extends DurableObject {
         clearTimeout(entry.timer);
         this.pending.delete(reqId);
       }
-      return { ok: false, error: "Telefon bağlantısı kesildi, lütfen uygulamadan tekrar bağlanın." };
+      return { ok: false, aborted_by_user: true, error: "Phone disconnected; task aborted." };
     }
 
     return await responsePromise;
@@ -646,6 +646,7 @@ export class PhoneRoom extends DurableObject {
       if (request.headers.get("Upgrade") !== "websocket") {
         return new Response("Expected WebSocket", { status: 426 });
       }
+      this.abortAllPending("New session started; stale tasks cancelled.");
       const oldSockets = this.ctx.getWebSockets();
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
@@ -655,29 +656,47 @@ export class PhoneRoom extends DurableObject {
           try { oldWs.close(1000, "replaced_by_new_connection"); } catch {}
         }
       }
-      this.notifyConnectWaiters(server);
       return new Response(null, { status: 101, webSocket: client });
     }
 
     if (url.pathname === "/command") {
       const payload = await request.json();
+      const startGen = this.sessionGeneration;
+
       if (payload.cmd === "phone_batch") {
-        const steps = Array.isArray(payload.args?.steps) ? payload.args.steps.slice(0, 15) : [];
+        const steps = Array.isArray(payload.args?.steps) ? payload.args.steps.slice(0, 120) : [];
         if (steps.length === 0) {
-          return jsonResponse({ ok: false, error: "steps dizisi boş." }, 200);
+          return jsonResponse({ ok: false, error: "steps array is empty." }, 200);
         }
         const results = [];
         let lastScreen = null;
         for (let i = 0; i < steps.length; i++) {
-          const norm = normalizeBatchStep(steps[i]);
-          const res = await this.sendOneCommand(norm.cmd, norm.args, 24000);
-          results.push({ step: i + 1, action: norm.cmd, ok: res.ok !== false, error: res.error });
-          if (res.elements) lastScreen = res;
-          if (res.ok === false) {
+          if (this.sessionGeneration !== startGen) {
             return jsonResponse({
               ok: false,
+              aborted_by_user: true,
               failed_step: i + 1,
-              error: res.error || "Adım başarısız oldu.",
+              error: "Task stopped by user.",
+              completed_steps: results,
+              last_screen: lastScreen
+            }, 200);
+          }
+          const norm = normalizeBatchStep(steps[i]);
+          const res = await this.sendOneCommand(norm.cmd, norm.args, 24000, startGen);
+          results.push({
+            step: i + 1,
+            action: norm.cmd,
+            ok: res.ok !== false,
+            error: res.error,
+            found_text: res.found_text
+          });
+          if (res.elements) lastScreen = res;
+          if (res.ok === false || res.aborted_by_user === true || this.sessionGeneration !== startGen) {
+            return jsonResponse({
+              ok: false,
+              aborted_by_user: res.aborted_by_user === true || this.sessionGeneration !== startGen,
+              failed_step: i + 1,
+              error: res.error || "Step failed or aborted.",
               completed_steps: results,
               last_screen: lastScreen
             }, 200);
@@ -691,11 +710,12 @@ export class PhoneRoom extends DurableObject {
         }, 200);
       }
 
-      const result = await this.sendOneCommand(payload.cmd, payload.args || {}, payload.timeoutMs || 28000);
+      const result = await this.sendOneCommand(payload.cmd, payload.args || {}, payload.timeoutMs || 28000, startGen);
       return jsonResponse(result, 200);
     }
 
     if (url.pathname === "/disconnect") {
+      this.abortAllPending("Session revoked.");
       for (const ws of this.ctx.getWebSockets()) {
         try { ws.close(1000, "revoked"); } catch {}
       }
@@ -713,39 +733,32 @@ export class PhoneRoom extends DurableObject {
     }
     let data;
     try { data = JSON.parse(message); } catch { return; }
+    if (data.type === "abort") {
+      this.abortAllPending(data.reason || "Task stopped by user.");
+      return;
+    }
     if (data.type === "res" && data.reqId && this.pending.has(data.reqId)) {
       const entry = this.pending.get(data.reqId);
       clearTimeout(entry.timer);
       this.pending.delete(data.reqId);
+      if (data.payload && data.payload.aborted_by_user === true) {
+        this.sessionGeneration++;
+      }
       entry.resolve(data.payload ?? { ok: true });
     }
   }
 
   async webSocketClose(ws) {
+    this.sessionGeneration++;
     for (const [reqId, entry] of Array.from(this.pending.entries())) {
       if (entry.ws !== ws) continue;
-      if (RETRYABLE_CMDS.has(entry.cmd) && !entry.retried) {
-        entry.retried = true;
-        const nextWs = this.getActiveSocket(ws) || await this.waitForSocket(3500);
-        if (nextWs && nextWs !== ws && this.pending.has(reqId)) {
-          entry.ws = nextWs;
-          try {
-            nextWs.send(JSON.stringify({
-              type: "cmd",
-              reqId,
-              cmd: entry.cmd,
-              args: entry.args || {},
-              ts: Date.now()
-            }));
-            continue;
-          } catch {}
-        }
-      }
-      if (this.pending.has(reqId)) {
-        clearTimeout(entry.timer);
-        this.pending.delete(reqId);
-        entry.resolve({ ok: false, error: "Telefon bağlantısı kapandı." });
-      }
+      clearTimeout(entry.timer);
+      this.pending.delete(reqId);
+      entry.resolve({
+        ok: false,
+        aborted_by_user: true,
+        error: "Phone disconnected; task aborted."
+      });
     }
   }
 
@@ -817,6 +830,17 @@ function normalizeUnifiedTool(toolName, rawArgs) {
         }
       };
     }
+    if (act === "find_and_tap") {
+      return {
+        cmd: "find_and_tap",
+        args: {
+          target_text: args.target_text || args.text || "",
+          max_swipes: args.max_swipes ?? 6,
+          scroll_dir: args.scroll_dir || "down",
+          label: args.label || ""
+        }
+      };
+    }
     if (act === "type_text") {
       return {
         cmd: "type_text",
@@ -839,8 +863,19 @@ function normalizeUnifiedTool(toolName, rawArgs) {
         args: { query: args.query || "", visual_tap: args.visual_tap ?? true }
       };
     }
+    if (act === "set_volume") {
+      return {
+        cmd: "set_volume",
+        args: {
+          volume_percent: args.volume_percent,
+          stream: args.stream || "media",
+          direction: args.direction || "",
+          label: args.label || ""
+        }
+      };
+    }
     if (act === "show_summary") {
-      return { cmd: "show_summary", args: { text: args.text || args.label || "Görev tamamlandı." } };
+      return { cmd: "show_summary", args: { text: args.text || args.label || "Task completed." } };
     }
   }
 
@@ -979,7 +1014,7 @@ export default {
           renderAuthorizeHtml({
             clientName: clientInfo.client_name || "Gemini MCP",
             params: rest,
-            errorMsg: consumeData.error || "Eşleştirme başarısız."
+            errorMsg: consumeData.error || "Pairing failed."
           }),
           { status: 400, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
         );
@@ -1110,7 +1145,7 @@ export default {
       if (rpc.method === "tools/call") {
         const toolName = rpc.params?.name;
         const toolArgs = rpc.params?.arguments || {};
-        const known = new Set(["phone_batch", "phone_read", "phone_act", "get_device_status", "get_screen_elements", "tap", "long_press", "swipe", "type_text", "press_system_key", "open_app", "wait_seconds", "show_summary"]);
+        const known = new Set(["phone_batch", "phone_read", "phone_act", "get_device_status", "get_screen_elements", "tap", "long_press", "swipe", "type_text", "press_system_key", "open_app", "wait_seconds", "set_volume", "find_and_tap", "show_summary"]);
         if (!known.has(toolName)) {
           return jsonResponse({
             jsonrpc: "2.0",

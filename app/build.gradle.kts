@@ -1,16 +1,6 @@
-import java.util.Base64
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
-}
-
-val debugKeystoreFile = file("debug-signing.keystore")
-val debugKeystoreB64File = file("debug-signing.p12.b64")
-if (!debugKeystoreFile.exists() && debugKeystoreB64File.exists()) {
-    debugKeystoreFile.writeBytes(
-        Base64.getMimeDecoder().decode(debugKeystoreB64File.readText())
-    )
 }
 
 android {
@@ -21,17 +11,18 @@ android {
         applicationId = "com.kreb.geminiphonemcp"
         minSdk = 24
         targetSdk = 34
-        versionCode = 7
-        versionName = "1.6.0"
+        versionCode = 9
+        versionName = "1.8.0"
     }
 
     signingConfigs {
         getByName("debug") {
-            if (debugKeystoreFile.exists()) {
-                storeFile = debugKeystoreFile
-                storePassword = "geminimcp2026"
-                keyAlias = "geminimcp"
-                keyPassword = "geminimcp2026"
+            val envStore = System.getenv("SIGNING_STORE_FILE")
+            if (!envStore.isNullOrBlank() && file(envStore).exists()) {
+                storeFile = file(envStore)
+                storePassword = System.getenv("SIGNING_STORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("SIGNING_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("SIGNING_KEY_PASSWORD") ?: ""
             }
         }
     }

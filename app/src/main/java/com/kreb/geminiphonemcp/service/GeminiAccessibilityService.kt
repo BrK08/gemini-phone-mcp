@@ -32,15 +32,18 @@ import com.kreb.geminiphonemcp.security.AppLanguage
 import com.kreb.geminiphonemcp.security.PermissionMode
 import com.kreb.geminiphonemcp.security.PrivacyMasker
 import com.kreb.geminiphonemcp.security.SecurityConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -64,6 +67,12 @@ class GeminiAccessibilityService : AccessibilityService() {
     private lateinit var config: SecurityConfig
     private lateinit var overlay: GeminiCursorOverlay
     private var socketClient: RelaySocketClient? = null
+    private val sessionEpoch = AtomicLong(0L)
+    private var activeCommandJob: Job? = null
+    private var activeAuxJob: Job? = null
+
+    @Volatile
+    private var activeReqId: String? = null
     @Volatile
     private var currentForegroundPkg: String = ""
     @Volatile
@@ -74,16 +83,21 @@ class GeminiAccessibilityService : AccessibilityService() {
     private fun tr(trText: String, enText: String): String =
         if (config.appLanguage == AppLanguage.EN) enText else trText
 
+    private fun ensureSessionActive(epoch: Long) {
+        if (!config.remoteEnabled || sessionEpoch.get() != epoch) {
+            throw CancellationException("Stopped by user")
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         config = SecurityConfig(this)
         overlay = GeminiCursorOverlay(this) {
-            config.remoteEnabled = false
-            config.clearTempAllows()
-            stopRelay()
-            overlay.hide()
-            notifyState("stopped_by_killswitch")
+            abortActiveSession(
+                reason = tr("Acil durdurma ile görev iptal edildi.", "Task aborted by kill switch."),
+                newState = "stopped_by_killswitch"
+            )
         }.apply {
             language = config.appLanguage
         }
@@ -93,7 +107,9 @@ class GeminiAccessibilityService : AccessibilityService() {
         overlay.onLaunchNativeGeminiVoice = { launchNativeGeminiOverlay() }
         overlay.onRunQuickDemo = { runVisualDemo() }
         overlay.onSendToOfficialGemini = { prompt, prependMcp ->
-            scope.launch {
+            activeAuxJob?.cancel()
+            activeAuxJob = scope.launch {
+                overlay.allowShow()
                 relayPromptToOfficialGemini(prompt, prependMcp)
             }
         }
@@ -105,6 +121,38 @@ class GeminiAccessibilityService : AccessibilityService() {
         if (config.remoteEnabled) {
             startRelay()
         }
+    }
+
+    private fun abortActiveSession(reason: String, newState: String) {
+        config.remoteEnabled = false
+        config.clearTempAllows()
+        sessionEpoch.incrementAndGet()
+
+        activeCommandJob?.cancel()
+        activeCommandJob = null
+        activeAuxJob?.cancel()
+        activeAuxJob = null
+
+        val pendingReq = activeReqId
+        activeReqId = null
+        if (pendingReq != null) {
+            try {
+                socketClient?.sendResponse(
+                    pendingReq,
+                    JSONObject().apply {
+                        put("ok", false)
+                        put("aborted_by_user", true)
+                        put("error", reason)
+                    }
+                )
+            } catch (_: Exception) {}
+        }
+
+        socketClient?.stop()
+        if (::overlay.isInitialized) {
+            overlay.hide()
+        }
+        notifyState(newState)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -130,10 +178,12 @@ class GeminiAccessibilityService : AccessibilityService() {
                 combined.contains("bir defalık") ||
                 combined.contains("bir defalik")
             )
-            if (isAllowBtn) {
+            if (isAllowBtn && config.remoteEnabled) {
                 scope.launch {
                     delay(340L)
-                    returnToPreviousAppIfNeeded()
+                    if (config.remoteEnabled) {
+                        returnToPreviousAppIfNeeded()
+                    }
                 }
             }
         }
@@ -164,10 +214,9 @@ class GeminiAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
-        stopRelay()
+        abortActiveSession("Service destroyed.", "disconnected")
         if (::overlay.isInitialized) {
             overlay.hideChatBubble()
-            overlay.hide()
         }
         scope.cancel()
         instance = null
@@ -201,21 +250,59 @@ class GeminiAccessibilityService : AccessibilityService() {
     }
 
     fun startRelay() {
+        activeCommandJob?.cancel()
+        activeCommandJob = null
+        activeReqId = null
+        sessionEpoch.incrementAndGet()
         config.remoteEnabled = true
+        if (::overlay.isInitialized) {
+            overlay.allowShow()
+        }
         if (socketClient == null) {
             socketClient = RelaySocketClient(
                 config = config,
                 onStateChanged = { state ->
                     notifyState(state)
-                    if (state == "connected") {
+                    if (state == "connected" && config.remoteEnabled) {
+                        overlay.allowShow()
                         overlay.show()
                         overlay.setStatus(tr("Gemini Bağlı", "Gemini Connected"), CursorAnimMode.IDLE)
                     }
                 },
                 onCommand = { reqId, cmd, args ->
-                    scope.launch {
-                        val result = handleCommand(cmd, args)
-                        socketClient?.sendResponse(reqId, result)
+                    val myEpoch = sessionEpoch.get()
+                    if (!config.remoteEnabled) {
+                        socketClient?.sendResponse(
+                            reqId,
+                            JSONObject().apply {
+                                put("ok", false)
+                                put("aborted_by_user", true)
+                                put("error", tr("Uzaktan kontrol durduruldu.", "Remote control stopped."))
+                            }
+                        )
+                    } else {
+                        activeCommandJob?.cancel()
+                        activeReqId = reqId
+                        activeCommandJob = scope.launch {
+                            val result = try {
+                                handleCommand(cmd, args, myEpoch)
+                            } catch (_: CancellationException) {
+                                JSONObject().apply {
+                                    put("ok", false)
+                                    put("aborted_by_user", true)
+                                    put("error", tr("Görev kullanıcı tarafından durduruldu.", "Task stopped by user."))
+                                }
+                            } catch (e: Exception) {
+                                errorJson(e.message ?: tr("Beklenmeyen hata.", "Unexpected error."))
+                            } finally {
+                                if (activeReqId == reqId) {
+                                    activeReqId = null
+                                }
+                            }
+                            if (sessionEpoch.get() == myEpoch && config.remoteEnabled) {
+                                socketClient?.sendResponse(reqId, result)
+                            }
+                        }
                     }
                 }
             )
@@ -224,9 +311,10 @@ class GeminiAccessibilityService : AccessibilityService() {
     }
 
     fun stopRelay() {
-        socketClient?.stop()
-        if (::overlay.isInitialized) overlay.hide()
-        notifyState("disconnected")
+        abortActiveSession(
+            reason = tr("Bağlantı kullanıcı tarafından kapatıldı.", "Disconnected by user."),
+            newState = "disconnected"
+        )
     }
 
     private fun launchNativeGeminiOverlay() {
@@ -433,8 +521,10 @@ class GeminiAccessibilityService : AccessibilityService() {
 
     fun runVisualDemo() {
         if (!::overlay.isInitialized) return
-        scope.launch {
+        activeAuxJob?.cancel()
+        activeAuxJob = scope.launch {
             val (w, h) = getScreenSize()
+            overlay.allowShow()
             overlay.show()
 
             overlay.playScanning(tr("Ekran taranıyor", "Scanning screen"))
@@ -619,19 +709,28 @@ class GeminiAccessibilityService : AccessibilityService() {
         return found
     }
 
-    private suspend fun handleFindAndTap(args: JSONObject, activePkg: String, isProtected: Boolean, isSettings: Boolean): JSONObject {
+    private suspend fun handleFindAndTap(
+        args: JSONObject,
+        activePkg: String,
+        isProtected: Boolean,
+        isSettings: Boolean,
+        epoch: Long
+    ): JSONObject {
+        ensureSessionActive(epoch)
         val targetText = args.optString("target_text", "").trim()
         if (targetText.isBlank()) return errorJson(tr("Aranacak metin boş.", "Target text is empty."))
-        val maxSwipes = args.optInt("max_swipes", 5).coerceIn(0, 12)
+        val maxSwipes = args.optInt("max_swipes", 6).coerceIn(0, 12)
         val scrollDir = args.optString("scroll_dir", "down").lowercase()
         val (w, h) = getScreenSize()
 
         overlay.playScanning(tr("Aranıyor: $targetText", "Finding: $targetText"), isProtected)
         delay(220)
+        ensureSessionActive(epoch)
 
         var coords = findMatchingNodeCenter(targetText)
         for (attempt in 0 until maxSwipes) {
             if (coords != null) break
+            ensureSessionActive(epoch)
             val (sx1, sy1, sx2, sy2, dirLabel) = when (scrollDir) {
                 "up" -> listOf(w * 0.5f, h * 0.32f, w * 0.5f, h * 0.72f, tr("Yukarı kaydırılıyor", "Scrolling up"))
                 "left" -> listOf(w * 0.82f, h * 0.5f, w * 0.18f, h * 0.5f, tr("Sola kaydırılıyor", "Swiping left"))
@@ -641,12 +740,15 @@ class GeminiAccessibilityService : AccessibilityService() {
             overlay.playSwipeAndAwaitArrival(
                 sx1 as Float, sy1 as Float, sx2 as Float, sy2 as Float, 560L, dirLabel as String
             )
+            ensureSessionActive(epoch)
             performSwipeGesture(sx1, sy1, sx2, sy2, 560L)
             delay(360L)
+            ensureSessionActive(epoch)
             coords = findMatchingNodeCenter(targetText)
         }
 
         if (coords == null) {
+            ensureSessionActive(epoch)
             overlay.enterThinking()
             return errorJson(tr("Bulunamadı: $targetText", "Not found: $targetText"))
         }
@@ -660,12 +762,15 @@ class GeminiAccessibilityService : AccessibilityService() {
             isSettings = isSettings,
             actionLabel = args.optString("label", "").ifBlank { tr("Tıkla: $targetText", "Tap: $targetText") }
         )
+        ensureSessionActive(epoch)
         if (!approval.allowed) return errorJson(approval.reason)
 
         overlay.playTapAndAwaitArrival(coords.first, coords.second, targetText)
+        ensureSessionActive(epoch)
         val ok = performTapGesture(coords.first, coords.second, 70L)
         delay(240L)
-        lastTaskSummary = "$targetText"
+        ensureSessionActive(epoch)
+        lastTaskSummary = targetText
         overlay.enterThinking()
         return JSONObject().apply {
             put("ok", ok)
@@ -676,10 +781,8 @@ class GeminiAccessibilityService : AccessibilityService() {
         }
     }
 
-    private suspend fun handleCommand(cmd: String, args: JSONObject): JSONObject {
-        if (!config.remoteEnabled) {
-            return errorJson(tr("Uzaktan kontrol kullanıcı tarafından durduruldu.", "Remote control stopped by user."))
-        }
+    private suspend fun handleCommand(cmd: String, args: JSONObject, epoch: Long): JSONObject {
+        ensureSessionActive(epoch)
 
         overlay.dismissSummaryAfterTap()
 
@@ -689,7 +792,7 @@ class GeminiAccessibilityService : AccessibilityService() {
         val mode = config.permissionMode
 
         return when (cmd) {
-            "find_and_tap" -> handleFindAndTap(args, activePkg, isProtected, isSettings)
+            "find_and_tap" -> handleFindAndTap(args, activePkg, isProtected, isSettings, epoch)
 
             "set_volume" -> {
                 val (w, h) = getScreenSize()
@@ -707,11 +810,13 @@ class GeminiAccessibilityService : AccessibilityService() {
                     isSettings = isSettings,
                     actionLabel = args.optString("label", tr("Ses seviyesi: $pctLabel", "Volume: $pctLabel"))
                 )
+                ensureSessionActive(epoch)
                 if (!approval.allowed) return errorJson(approval.reason)
 
                 overlay.setStatus(tr("Ses: $pctLabel", "Vol: $pctLabel"), CursorAnimMode.SCANNING)
                 val res = adjustDeviceVolume(args)
                 delay(220)
+                ensureSessionActive(epoch)
                 lastTaskSummary = tr(
                     "Ses seviyesi %${res.optInt("percent")} yapıldı.",
                     "Volume set to ${res.optInt("percent")}%."
@@ -721,6 +826,7 @@ class GeminiAccessibilityService : AccessibilityService() {
             }
 
             "show_summary" -> {
+                ensureSessionActive(epoch)
                 val summaryText = args.optString("text", "").ifBlank {
                     lastTaskSummary.ifBlank { tr("Görev tamamlandı.", "Task completed.") }
                 }
@@ -747,11 +853,13 @@ class GeminiAccessibilityService : AccessibilityService() {
 
             "get_screen_elements" -> {
                 returnToPreviousAppIfNeeded()
+                ensureSessionActive(epoch)
                 val pkgNow = rootInActiveWindow?.packageName?.toString() ?: currentForegroundPkg
                 val protNow = config.isProtectedApp(pkgNow)
                 overlay.show()
                 overlay.playScanning(tr("Ekran taranıyor", "Scanning screen"), protNow)
                 delay(280)
+                ensureSessionActive(epoch)
                 val includeNonInteractive = args.optBoolean("include_non_interactive", true)
                 val tree = captureUiTree(includeNonInteractive, pkgNow, protNow)
                 overlay.enterThinking()
@@ -776,11 +884,14 @@ class GeminiAccessibilityService : AccessibilityService() {
                     isSettings = isSettings,
                     actionLabel = effectiveLabel
                 )
+                ensureSessionActive(epoch)
                 if (!approval.allowed) return errorJson(approval.reason)
 
                 overlay.playTapAndAwaitArrival(x, y, label)
+                ensureSessionActive(epoch)
                 val ok = performTapGesture(x, y, 70L)
                 delay(220)
+                ensureSessionActive(epoch)
                 lastTaskSummary = effectiveLabel
                 overlay.enterThinking()
                 JSONObject().apply {
@@ -807,11 +918,14 @@ class GeminiAccessibilityService : AccessibilityService() {
                     isSettings = isSettings,
                     actionLabel = label
                 )
+                ensureSessionActive(epoch)
                 if (!approval.allowed) return errorJson(approval.reason)
 
                 overlay.playLongPressAndAwaitArrival(x, y, durationMs, label)
+                ensureSessionActive(epoch)
                 val ok = performTapGesture(x, y, durationMs)
                 delay(260)
+                ensureSessionActive(epoch)
                 lastTaskSummary = label
                 overlay.enterThinking()
                 JSONObject().apply { put("ok", ok); put("action", "long_press") }
@@ -844,11 +958,14 @@ class GeminiAccessibilityService : AccessibilityService() {
                     isSettings = isSettings,
                     actionLabel = label
                 )
+                ensureSessionActive(epoch)
                 if (!approval.allowed) return errorJson(approval.reason)
 
                 overlay.playSwipeAndAwaitArrival(x1, y1, x2, y2, durationMs, label)
+                ensureSessionActive(epoch)
                 val ok = performSwipeGesture(x1, y1, x2, y2, durationMs)
                 delay(240)
+                ensureSessionActive(epoch)
                 lastTaskSummary = label
                 overlay.enterThinking()
                 JSONObject().apply { put("ok", ok); put("action", "swipe") }
@@ -874,16 +991,20 @@ class GeminiAccessibilityService : AccessibilityService() {
                     isSettings = isSettings,
                     actionLabel = label
                 )
+                ensureSessionActive(epoch)
                 if (!approval.allowed) return errorJson(approval.reason)
 
                 if (hasCoords) {
                     overlay.playTapAndAwaitArrival(tx, ty, tr("Alana odaklanılıyor", "Focusing field"))
+                    ensureSessionActive(epoch)
                     performTapGesture(tx, ty, 65L)
                     delay(360)
+                    ensureSessionActive(epoch)
                 }
                 overlay.playTyping(tx, ty, tr("Harf harf yazılıyor", "Typing characters"))
-                val ok = performUnicodeInput(text, clearFirst, submit, tx, ty)
+                val ok = performUnicodeInput(text, clearFirst, submit, tx, ty, epoch)
                 delay(220)
+                ensureSessionActive(epoch)
                 lastTaskSummary = tr("\"$preview\" yazıldı.", "Typed \"$preview\".")
                 overlay.enterThinking()
                 JSONObject().apply { put("ok", ok); put("action", "type_text") }
@@ -901,6 +1022,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                     isSettings = isSettings,
                     actionLabel = tr("Sistem tuşu: $key", "System key: $key")
                 )
+                ensureSessionActive(epoch)
                 if (!approval.allowed) return errorJson(approval.reason)
 
                 overlay.setStatus(tr("Tuş: $key", "Key: $key"), CursorAnimMode.SCANNING)
@@ -914,6 +1036,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                 }
                 val ok = performGlobalAction(globalAction)
                 delay(300)
+                ensureSessionActive(epoch)
                 lastTaskSummary = tr("Sistem tuşu ($key) uygulandı.", "Pressed system key ($key).")
                 overlay.enterThinking()
                 JSONObject().apply { put("ok", ok); put("key", key) }
@@ -938,6 +1061,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                     isSettings = targetSettings,
                     actionLabel = tr("Uygulama aç: ${match.second}", "Open app: ${match.second}")
                 )
+                ensureSessionActive(epoch)
                 if (!approval.allowed) return errorJson(approval.reason)
 
                 overlay.show()
@@ -948,6 +1072,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                         overlay.setStatus(tr("Ana ekrana dönülüyor", "Going home"), CursorAnimMode.SCANNING)
                         performGlobalAction(GLOBAL_ACTION_HOME)
                         delay(650)
+                        ensureSessionActive(epoch)
                     }
                     overlay.playScanning(tr("${match.second} aranıyor", "Finding ${match.second}"))
                     val iconCenter = findAppIconOnHomeScreen(match.second, query)
@@ -957,8 +1082,10 @@ class GeminiAccessibilityService : AccessibilityService() {
                             iconCenter.second,
                             tr("${match.second} açılıyor", "Opening ${match.second}")
                         )
+                        ensureSessionActive(epoch)
                         openedVisually = performTapGesture(iconCenter.first, iconCenter.second, 70L)
                         delay(750)
+                        ensureSessionActive(epoch)
                     }
                 }
 
@@ -972,6 +1099,7 @@ class GeminiAccessibilityService : AccessibilityService() {
                     launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     startActivity(launchIntent)
                     delay(800)
+                    ensureSessionActive(epoch)
                 }
 
                 lastTaskSummary = tr("${match.second} açıldı.", "Opened ${match.second}.")
@@ -989,11 +1117,14 @@ class GeminiAccessibilityService : AccessibilityService() {
                 val returnScreen = args.optBoolean("return_screen", true)
                 overlay.enterThinking()
                 delay((secs * 1000).toLong())
+                ensureSessionActive(epoch)
                 if (returnScreen) {
                     returnToPreviousAppIfNeeded()
+                    ensureSessionActive(epoch)
                     val pkg = rootInActiveWindow?.packageName?.toString() ?: currentForegroundPkg
                     overlay.playScanning(tr("Ekran taranıyor", "Scanning screen"), config.isProtectedApp(pkg))
                     delay(220)
+                    ensureSessionActive(epoch)
                     val tree = captureUiTree(true, pkg, config.isProtectedApp(pkg))
                     overlay.enterThinking()
                     tree
@@ -1274,7 +1405,8 @@ class GeminiAccessibilityService : AccessibilityService() {
         text: String,
         clearFirst: Boolean,
         tx: Float,
-        ty: Float
+        ty: Float,
+        epoch: Long? = null
     ): Boolean {
         target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         if (clearFirst) {
@@ -1290,6 +1422,7 @@ class GeminiAccessibilityService : AccessibilityService() {
         var anyCharSet = false
 
         for (i in 0 until text.length) {
+            if (epoch != null) ensureSessionActive(epoch)
             val ch = text[i]
             if (Character.isSurrogate(ch)) {
                 if (Character.isHighSurrogate(ch) && i + 1 < text.length && Character.isLowSurrogate(text[i + 1])) {
@@ -1333,7 +1466,8 @@ class GeminiAccessibilityService : AccessibilityService() {
         clearFirst: Boolean,
         submit: Boolean,
         fallbackX: Float,
-        fallbackY: Float
+        fallbackY: Float,
+        epoch: Long
     ): Boolean {
         val root = rootInActiveWindow ?: return false
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
@@ -1343,12 +1477,15 @@ class GeminiAccessibilityService : AccessibilityService() {
             root.recycle()
             return false
         }
-        val ok = performHumanTyping(focused, text, clearFirst, fallbackX, fallbackY)
-        if (submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        val ok = try {
+            performHumanTyping(focused, text, clearFirst, fallbackX, fallbackY, epoch)
+        } finally {
+            if (submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && sessionEpoch.get() == epoch) {
+                focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            }
+            focused.recycle()
+            root.recycle()
         }
-        focused.recycle()
-        root.recycle()
         return ok
     }
 

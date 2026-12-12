@@ -103,6 +103,9 @@ class GeminiCursorOverlay(
     private var summaryDismissRunnable: Runnable? = null
     private var summaryTapDismissRunnable: Runnable? = null
 
+    @Volatile
+    private var isSuppressed: Boolean = false
+
     private val idleHideTimeoutMs = 15000L
 
     var language: AppLanguage = AppLanguage.TR
@@ -123,6 +126,10 @@ class GeminiCursorOverlay(
     }
 
     fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(context)
+
+    fun allowShow() {
+        isSuppressed = false
+    }
 
     fun refreshScreenMetrics() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -156,19 +163,24 @@ class GeminiCursorOverlay(
     }
 
     private fun armIdleAutoHide() {
+        if (isSuppressed) return
         idleAutoHideRunnable?.let { mainHandler.removeCallbacks(it) }
         val r = Runnable {
             if (approvalView == null) {
-                hideCursorAndKillSwitch()
+                hideCursorAndKillSwitch(suppress = false)
             }
         }
         idleAutoHideRunnable = r
         mainHandler.postDelayed(r, idleHideTimeoutMs)
     }
 
-    private fun hideCursorAndKillSwitch() {
+    private fun hideCursorAndKillSwitch(suppress: Boolean) {
+        if (suppress) {
+            isSuppressed = true
+            mainHandler.removeCallbacksAndMessages(null)
+        }
         clearAllTimers()
-        dismissApproval(ApprovalDecision.DENY)
+        dismissApprovalInternal(ApprovalDecision.DENY, rearmCursor = false)
         cursorView?.let {
             try { wm.removeView(it) } catch (_: Exception) {}
         }
@@ -180,8 +192,9 @@ class GeminiCursorOverlay(
     }
 
     fun show() {
+        isSuppressed = false
         mainHandler.post {
-            if (!canDrawOverlays()) return@post
+            if (isSuppressed || !canDrawOverlays()) return@post
             refreshScreenMetrics()
             clearAllTimers()
             ensureCursorAttachedOnMain()
@@ -191,7 +204,7 @@ class GeminiCursorOverlay(
     }
 
     private fun ensureCursorAttachedOnMain() {
-        if (cursorView != null || !canDrawOverlays()) return
+        if (isSuppressed || cursorView != null || !canDrawOverlays()) return
         val view = SparkleCursorView(context)
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -216,13 +229,17 @@ class GeminiCursorOverlay(
     }
 
     fun hide() {
+        isSuppressed = true
+        mainHandler.removeCallbacksAndMessages(null)
         mainHandler.post {
-            hideCursorAndKillSwitch()
+            hideCursorAndKillSwitch(suppress = true)
         }
     }
 
     fun setStatus(label: String, mode: CursorAnimMode = CursorAnimMode.IDLE) {
+        if (isSuppressed) return
         mainHandler.post {
+            if (isSuppressed) return@post
             clearAllTimers()
             if (cursorView == null) {
                 refreshScreenMetrics()
@@ -235,7 +252,9 @@ class GeminiCursorOverlay(
     }
 
     fun enterThinking() {
+        if (isSuppressed) return
         mainHandler.post {
+            if (isSuppressed) return@post
             clearAllTimers()
             if (cursorView == null) {
                 refreshScreenMetrics()
@@ -248,7 +267,9 @@ class GeminiCursorOverlay(
     }
 
     fun showTaskSummary(summaryText: String) {
+        if (isSuppressed) return
         mainHandler.post {
+            if (isSuppressed) return@post
             clearAllTimers()
             if (cursorView == null) {
                 refreshScreenMetrics()
@@ -259,7 +280,7 @@ class GeminiCursorOverlay(
             cursorView?.playCompletionCheckAndSummary(clean.ifBlank { tr("Görev tamamlandı.", "Task completed.") })
 
             val autoHide = Runnable {
-                hideCursorAndKillSwitch()
+                hideCursorAndKillSwitch(suppress = false)
             }
             summaryDismissRunnable = autoHide
             mainHandler.postDelayed(autoHide, 7000L)
@@ -267,10 +288,11 @@ class GeminiCursorOverlay(
     }
 
     fun dismissSummaryAfterTap() {
+        if (isSuppressed) return
         mainHandler.post {
-            if (summaryTapDismissRunnable != null) return@post
+            if (isSuppressed || summaryTapDismissRunnable != null) return@post
             val r = Runnable {
-                hideCursorAndKillSwitch()
+                hideCursorAndKillSwitch(suppress = false)
             }
             summaryTapDismissRunnable = r
             mainHandler.postDelayed(r, 5000L)
@@ -278,7 +300,9 @@ class GeminiCursorOverlay(
     }
 
     fun playScanning(label: String = "Ekran taranıyor", warning: Boolean = false) {
+        if (isSuppressed) return
         mainHandler.post {
+            if (isSuppressed) return@post
             clearAllTimers()
             if (cursorView == null) {
                 refreshScreenMetrics()
@@ -291,7 +315,9 @@ class GeminiCursorOverlay(
     }
 
     fun playTapPulse(x: Float, y: Float, label: String = "") {
+        if (isSuppressed) return
         mainHandler.post {
+            if (isSuppressed) return@post
             clearAllTimers()
             if (cursorView == null) {
                 refreshScreenMetrics()
@@ -304,9 +330,10 @@ class GeminiCursorOverlay(
     }
 
     suspend fun playTapAndAwaitArrival(x: Float, y: Float, label: String = "") {
+        if (isSuppressed) return
         val arrived = CompletableDeferred<Unit>()
         mainHandler.post {
-            if (!canDrawOverlays()) {
+            if (isSuppressed || !canDrawOverlays()) {
                 arrived.complete(Unit)
                 return@post
             }
@@ -328,7 +355,9 @@ class GeminiCursorOverlay(
     }
 
     fun playLongPress(x: Float, y: Float, durationMs: Long, label: String = "") {
+        if (isSuppressed) return
         mainHandler.post {
+            if (isSuppressed) return@post
             clearAllTimers()
             if (cursorView == null) {
                 refreshScreenMetrics()
@@ -341,9 +370,10 @@ class GeminiCursorOverlay(
     }
 
     suspend fun playLongPressAndAwaitArrival(x: Float, y: Float, durationMs: Long, label: String = "") {
+        if (isSuppressed) return
         val arrived = CompletableDeferred<Unit>()
         mainHandler.post {
-            if (!canDrawOverlays()) {
+            if (isSuppressed || !canDrawOverlays()) {
                 arrived.complete(Unit)
                 return@post
             }
@@ -365,7 +395,9 @@ class GeminiCursorOverlay(
     }
 
     fun playSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long, label: String = "") {
+        if (isSuppressed) return
         mainHandler.post {
+            if (isSuppressed) return@post
             clearAllTimers()
             if (cursorView == null) {
                 refreshScreenMetrics()
@@ -385,9 +417,10 @@ class GeminiCursorOverlay(
         durationMs: Long,
         label: String = ""
     ) {
+        if (isSuppressed) return
         val arrived = CompletableDeferred<Unit>()
         mainHandler.post {
-            if (!canDrawOverlays()) {
+            if (isSuppressed || !canDrawOverlays()) {
                 arrived.complete(Unit)
                 return@post
             }
@@ -409,7 +442,9 @@ class GeminiCursorOverlay(
     }
 
     fun playTyping(x: Float, y: Float, label: String = "Metin yazılıyor") {
+        if (isSuppressed) return
         mainHandler.post {
+            if (isSuppressed) return@post
             clearAllTimers()
             if (cursorView == null) {
                 refreshScreenMetrics()
@@ -902,10 +937,11 @@ class GeminiCursorOverlay(
         allowTempOption: Boolean,
         timeoutMs: Long = 25000L
     ): ApprovalDecision {
+        if (isSuppressed) return ApprovalDecision.DENY
         val deferred = CompletableDeferred<ApprovalDecision>()
         mainHandler.post {
             clearAllTimers()
-            if (!canDrawOverlays()) {
+            if (isSuppressed || !canDrawOverlays()) {
                 deferred.complete(ApprovalDecision.DENY)
                 return@post
             }
@@ -919,7 +955,7 @@ class GeminiCursorOverlay(
                 CursorAnimMode.WARNING,
                 null
             )
-            dismissApproval(ApprovalDecision.DENY)
+            dismissApprovalInternal(ApprovalDecision.DENY, rearmCursor = false)
             currentDeferred = deferred
 
             val cardWidth = min((screenWidth * 0.86f).toInt(), dp(312))
@@ -1009,7 +1045,7 @@ class GeminiCursorOverlay(
                     }
                     addView(iv)
                     addView(tv)
-                    setOnClickListener { dismissApproval(decision) }
+                    setOnClickListener { dismissApprovalInternal(decision, rearmCursor = true) }
                 }
             }
 
@@ -1080,7 +1116,7 @@ class GeminiCursorOverlay(
                 addListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) {
                         if (currentDeferred === deferred) {
-                            dismissApproval(ApprovalDecision.DENY)
+                            dismissApprovalInternal(ApprovalDecision.DENY, rearmCursor = true)
                         }
                     }
                 })
@@ -1090,7 +1126,7 @@ class GeminiCursorOverlay(
         return deferred.await()
     }
 
-    private fun dismissApproval(decision: ApprovalDecision) {
+    private fun dismissApprovalInternal(decision: ApprovalDecision, rearmCursor: Boolean) {
         approvalTimerAnimator?.cancel()
         approvalTimerAnimator = null
         approvalView?.let {
@@ -1102,12 +1138,14 @@ class GeminiCursorOverlay(
         if (def != null && !def.isCompleted) {
             def.complete(decision)
         }
-        cursorView?.setStatusAndMode(tr("Düşünüyor...", "Thinking..."), CursorAnimMode.THINKING)
-        armIdleAutoHide()
+        if (rearmCursor && !isSuppressed) {
+            cursorView?.setStatusAndMode(tr("Düşünüyor...", "Thinking..."), CursorAnimMode.THINKING)
+            armIdleAutoHide()
+        }
     }
 
     private fun showKillSwitch() {
-        if (killSwitchView != null || !canDrawOverlays()) return
+        if (isSuppressed || killSwitchView != null || !canDrawOverlays()) return
         val pill = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1160,7 +1198,10 @@ class GeminiCursorOverlay(
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) onKillSwitch()
+                    if (!moved) {
+                        isSuppressed = true
+                        onKillSwitch()
+                    }
                     true
                 }
                 else -> false

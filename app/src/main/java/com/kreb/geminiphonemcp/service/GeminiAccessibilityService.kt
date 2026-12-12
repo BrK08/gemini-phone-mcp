@@ -41,6 +41,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 class GeminiAccessibilityService : AccessibilityService() {

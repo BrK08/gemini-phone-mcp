@@ -1,0 +1,185 @@
+package com.kreb.geminiphonemcp.net
+
+import android.os.Handler
+import android.os.Looper
+import com.kreb.geminiphonemcp.security.SecurityConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+data class PairingResult(
+    val ok: Boolean,
+    val code: String = "",
+    val expiresAt: Long = 0L,
+    val error: String = ""
+)
+
+class RelaySocketClient(
+    private val config: SecurityConfig,
+    private val onStateChanged: (state: String) -> Unit,
+    private val onCommand: (reqId: String, cmd: String, args: JSONObject) -> Unit
+) {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var webSocket: WebSocket? = null
+    private var shouldRun = false
+    private var reconnectDelayMs = 2000L
+
+    private val pingRunnable = object : Runnable {
+        override fun run() {
+            val ws = webSocket
+            if (shouldRun && ws != null) {
+                ws.send("ping")
+                handler.postDelayed(this, 25000L)
+            }
+        }
+    }
+
+    private val reconnectRunnable = Runnable {
+        if (shouldRun) openSocket()
+    }
+
+    fun start() {
+        shouldRun = true
+        reconnectDelayMs = 2000L
+        openSocket()
+    }
+
+    fun stop() {
+        shouldRun = false
+        handler.removeCallbacks(pingRunnable)
+        handler.removeCallbacks(reconnectRunnable)
+        try {
+            webSocket?.close(1000, "user_stopped")
+        } catch (_: Exception) {}
+        webSocket = null
+        onStateChanged("disconnected")
+    }
+
+    fun sendResponse(reqId: String, payload: JSONObject) {
+        val wrapper = JSONObject().apply {
+            put("type", "res")
+            put("reqId", reqId)
+            put("payload", payload)
+        }
+        webSocket?.send(wrapper.toString())
+    }
+
+    private fun openSocket() {
+        handler.removeCallbacks(reconnectRunnable)
+        onStateChanged("connecting")
+        val wsUrl = config.relayUrl
+            .replaceFirst("https://", "wss://")
+            .replaceFirst("http://", "ws://") + "/ws/device"
+
+        val req = Request.Builder()
+            .url(wsUrl)
+            .header("Authorization", "Bearer ${config.deviceId}:${config.deviceSecret}")
+            .build()
+
+        webSocket = client.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(ws: WebSocket, response: Response) {
+                reconnectDelayMs = 2000L
+                onStateChanged("connected")
+                handler.removeCallbacks(pingRunnable)
+                handler.postDelayed(pingRunnable, 25000L)
+            }
+
+            override fun onMessage(ws: WebSocket, text: String) {
+                if (text == "pong" || text == "ping") return
+                try {
+                    val obj = JSONObject(text)
+                    if (obj.optString("type") == "cmd") {
+                        val reqId = obj.optString("reqId")
+                        val cmd = obj.optString("cmd")
+                        val args = obj.optJSONObject("args") ?: JSONObject()
+                        if (reqId.isNotBlank() && cmd.isNotBlank()) {
+                            onCommand(reqId, cmd, args)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+
+            override fun onClosing(ws: WebSocket, code: Int, reason: String) {
+                ws.close(1000, null)
+            }
+
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                scheduleReconnect()
+            }
+
+            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                scheduleReconnect()
+            }
+        })
+    }
+
+    private fun scheduleReconnect() {
+        handler.removeCallbacks(pingRunnable)
+        webSocket = null
+        if (!shouldRun) {
+            onStateChanged("disconnected")
+            return
+        }
+        onStateChanged("reconnecting")
+        handler.postDelayed(reconnectRunnable, reconnectDelayMs)
+        reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(20000L)
+    }
+
+    suspend fun createPairingCode(): PairingResult = withContext(Dispatchers.IO) {
+        try {
+            val payload = JSONObject().apply {
+                put("device_id", config.deviceId)
+                put("device_secret", config.deviceSecret)
+                put("device_name", config.deviceName)
+            }
+            val req = Request.Builder()
+                .url("${config.relayUrl}/api/pair/create")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext PairingResult(false, error = "HTTP ${resp.code}: $body")
+                }
+                val json = JSONObject(body)
+                PairingResult(
+                    ok = true,
+                    code = json.optString("pairing_code"),
+                    expiresAt = json.optLong("expires_at", 0L)
+                )
+            }
+        } catch (e: Exception) {
+            PairingResult(false, error = e.message ?: "Bağlantı hatası")
+        }
+    }
+
+    suspend fun revokeAllSessions(): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val payload = JSONObject().apply {
+                put("device_id", config.deviceId)
+                put("device_secret", config.deviceSecret)
+            }
+            val req = Request.Builder()
+                .url("${config.relayUrl}/api/device/revoke")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            client.newCall(req).execute().use { it.isSuccessful }
+        } catch (_: Exception) {
+            false
+        }
+    }
+}

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Gemini Phone MCP</string>
+    <string name="accessibility_service_label">Gemini Phone MCP Kontrol</string>
+    <string name="accessibility_description">Gemini MCP bağlantısı üzerinden ekranda özel imleçle kontrollü tıklama, yerel şifre/IBAN/TCKN maskeleme ve bankacılık onayı sağlar.</string>
+</resources>

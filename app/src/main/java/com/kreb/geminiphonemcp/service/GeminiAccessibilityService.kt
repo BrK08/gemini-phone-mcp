@@ -1,0 +1,746 @@
+package com.kreb.geminiphonemcp.service
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.util.DisplayMetrics
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.app.NotificationCompat
+import com.kreb.geminiphonemcp.MainActivity
+import com.kreb.geminiphonemcp.R
+import com.kreb.geminiphonemcp.net.RelaySocketClient
+import com.kreb.geminiphonemcp.overlay.ApprovalDecision
+import com.kreb.geminiphonemcp.overlay.GeminiCursorOverlay
+import com.kreb.geminiphonemcp.security.PermissionMode
+import com.kreb.geminiphonemcp.security.PrivacyMasker
+import com.kreb.geminiphonemcp.security.SecurityConfig
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+
+class GeminiAccessibilityService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        var instance: GeminiAccessibilityService? = null
+
+        @Volatile
+        var connectionState: String = "disconnected"
+
+        var onStatusListener: ((String) -> Unit)? = null
+
+        private const val CHANNEL_ID = "gemini_mcp_service"
+        private const val NOTIF_ID = 4401
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var config: SecurityConfig
+    private lateinit var overlay: GeminiCursorOverlay
+    private var socketClient: RelaySocketClient? = null
+    @Volatile
+    private var currentForegroundPkg: String = ""
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        config = SecurityConfig(this)
+        overlay = GeminiCursorOverlay(this) {
+            config.remoteEnabled = false
+            config.clearTempAllows()
+            stopRelay()
+            overlay.hide()
+            notifyState("stopped_by_killswitch")
+        }
+        startForegroundPersistent()
+        if (config.remoteEnabled) {
+            startRelay()
+        }
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val pkg = event?.packageName?.toString()
+        if (!pkg.isNullOrBlank() && pkg != packageName) {
+            currentForegroundPkg = pkg
+        }
+    }
+
+    override fun onInterrupt() {}
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stopRelay()
+        if (::overlay.isInitialized) overlay.hide()
+        scope.cancel()
+        instance = null
+    }
+
+    fun startRelay() {
+        config.remoteEnabled = true
+        if (socketClient == null) {
+            socketClient = RelaySocketClient(
+                config = config,
+                onStateChanged = { state ->
+                    notifyState(state)
+                    if (state == "connected") {
+                        overlay.show()
+                        overlay.setStatus("Gemini Bağlı", false)
+                    }
+                },
+                onCommand = { reqId, cmd, args ->
+                    scope.launch {
+                        val result = handleCommand(cmd, args)
+                        socketClient?.sendResponse(reqId, result)
+                    }
+                }
+            )
+        }
+        socketClient?.start()
+    }
+
+    fun stopRelay() {
+        socketClient?.stop()
+        if (::overlay.isInitialized) overlay.hide()
+        notifyState("disconnected")
+    }
+
+    fun runVisualDemo() {
+        if (!::overlay.isInitialized) return
+        scope.launch {
+            val (w, h) = getScreenSize()
+            overlay.show()
+            overlay.setStatus("Demo başlatılıyor...", false)
+            delay(350)
+            overlay.playTapPulse(w * 0.30f, h * 0.38f, "Arama butonuna dokunuluyor")
+            delay(950)
+            overlay.playSwipe(w * 0.50f, h * 0.72f, w * 0.50f, h * 0.34f, 480L, "Ekran kaydırılıyor")
+            delay(750)
+            val decision = overlay.requestOnCursorApproval(
+                targetX = w * 0.55f,
+                targetY = h * 0.52f,
+                title = "Bankacılık / Korumalı Ekran",
+                message = "Örnek onay kartı: 'Onayla' butonuna tıklamak için izniniz gerekiyor.",
+                isBankingOrProtected = true,
+                allowTempOption = true,
+                timeoutMs = 15000L
+            )
+            val msg = when (decision) {
+                ApprovalDecision.ALLOW_ONCE -> "Tek seferlik izin verildi"
+                ApprovalDecision.ALLOW_5_MIN -> "5 dakika izin verildi"
+                ApprovalDecision.DENY -> "İşlem reddedildi"
+            }
+            overlay.setStatus(msg, decision == ApprovalDecision.DENY)
+            delay(1800)
+            if (!config.remoteEnabled || connectionState != "connected") {
+                overlay.hide()
+            } else {
+                overlay.setStatus("Gemini Bağlı", false)
+            }
+        }
+    }
+
+    private fun notifyState(state: String) {
+        connectionState = state
+        onStatusListener?.invoke(state)
+        updateNotification(state)
+    }
+
+    private fun startForegroundPersistent() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "Gemini Phone MCP Bağlantısı",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            nm.createNotificationChannel(ch)
+        }
+        val notif = buildNotification("hazır")
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun updateNotification(state: String) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID, buildNotification(state))
+        } catch (_: Exception) {}
+    }
+
+    private fun buildNotification(state: String): Notification {
+        val intent = Intent(this, MainActivity::class.java)
+        val pi = PendingIntent.getActivity(
+            this, 0, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val text = when (state) {
+            "connected" -> "Gemini bağlı · Mod: ${config.permissionMode.titleTr}"
+            "connecting", "reconnecting" -> "Relay sunucusuna bağlanılıyor..."
+            "stopped_by_killswitch" -> "Acil durdurma ile bağlantı kesildi"
+            else -> "Beklemede · Bağlantı kapalı"
+        }
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notif_sparkle)
+            .setContentTitle("Gemini Phone MCP")
+            .setContentText(text)
+            .setOngoing(true)
+            .setContentIntent(pi)
+            .build()
+    }
+
+    private suspend fun handleCommand(cmd: String, args: JSONObject): JSONObject {
+        if (!config.remoteEnabled) {
+            return errorJson("Uzaktan kontrol kullanıcı tarafından durduruldu.")
+        }
+
+        val activePkg = rootInActiveWindow?.packageName?.toString() ?: currentForegroundPkg
+        val isProtected = config.isProtectedApp(activePkg)
+        val isSettings = config.isSystemSettingsApp(activePkg)
+        val mode = config.permissionMode
+
+        return when (cmd) {
+            "get_device_status" -> {
+                val (w, h) = getScreenSize()
+                JSONObject().apply {
+                    put("ok", true)
+                    put("device_name", config.deviceName)
+                    put("screen_width", w)
+                    put("screen_height", h)
+                    put("foreground_package", activePkg)
+                    put("is_protected_app", isProtected)
+                    put("permission_mode", mode.wireName)
+                    put("privacy_shield", config.privacyShieldEnabled)
+                }
+            }
+
+            "get_screen_elements" -> {
+                overlay.show()
+                overlay.setStatus("Ekran okunuyor...", isProtected)
+                val includeNonInteractive = args.optBoolean("include_non_interactive", true)
+                captureUiTree(includeNonInteractive, activePkg, isProtected)
+            }
+
+            "tap" -> {
+                val x = args.optDouble("x", -1.0).toFloat()
+                val y = args.optDouble("y", -1.0).toFloat()
+                val label = args.optString("label", "Hedef noktaya dokun")
+                if (x < 0f || y < 0f) return errorJson("Geçersiz koordinat.")
+
+                val targetNodeText = findNodeLabelAt(x.toInt(), y.toInt())
+                val effectiveLabel = if (targetNodeText.isNotBlank()) "$label ($targetNodeText)" else label
+
+                val approval = checkPermissionAndPrompt(
+                    actionType = "tap",
+                    targetX = x,
+                    targetY = y,
+                    activePkg = activePkg,
+                    isProtected = isProtected,
+                    isSettings = isSettings,
+                    actionLabel = effectiveLabel
+                )
+                if (!approval.allowed) return errorJson(approval.reason)
+
+                overlay.playTapPulse(x, y, label)
+                delay(320)
+                val ok = performTapGesture(x, y, 65L)
+                delay(180)
+                overlay.setStatus("Gemini Bağlı", false)
+                JSONObject().apply {
+                    put("ok", ok)
+                    put("action", "tap")
+                    put("x", x.toInt())
+                    put("y", y.toInt())
+                }
+            }
+
+            "long_press" -> {
+                val x = args.optDouble("x", -1.0).toFloat()
+                val y = args.optDouble("y", -1.0).toFloat()
+                val durationMs = args.optLong("duration_ms", 700L).coerceIn(300L, 3000L)
+                val label = args.optString("label", "Uzun basma")
+                if (x < 0f || y < 0f) return errorJson("Geçersiz koordinat.")
+
+                val approval = checkPermissionAndPrompt(
+                    actionType = "long_press",
+                    targetX = x,
+                    targetY = y,
+                    activePkg = activePkg,
+                    isProtected = isProtected,
+                    isSettings = isSettings,
+                    actionLabel = label
+                )
+                if (!approval.allowed) return errorJson(approval.reason)
+
+                overlay.playTapPulse(x, y, label)
+                delay(300)
+                val ok = performTapGesture(x, y, durationMs)
+                overlay.setStatus("Gemini Bağlı", false)
+                JSONObject().apply { put("ok", ok); put("action", "long_press") }
+            }
+
+            "swipe" -> {
+                val x1 = args.optDouble("x1", -1.0).toFloat()
+                val y1 = args.optDouble("y1", -1.0).toFloat()
+                val x2 = args.optDouble("x2", -1.0).toFloat()
+                val y2 = args.optDouble("y2", -1.0).toFloat()
+                val durationMs = args.optLong("duration_ms", 350L).coerceIn(120L, 2000L)
+                val label = args.optString("label", "Ekran kaydırılıyor")
+                if (x1 < 0f || y1 < 0f || x2 < 0f || y2 < 0f) return errorJson("Geçersiz kaydırma koordinatı.")
+
+                val approval = checkPermissionAndPrompt(
+                    actionType = "swipe",
+                    targetX = x1,
+                    targetY = y1,
+                    activePkg = activePkg,
+                    isProtected = isProtected,
+                    isSettings = isSettings,
+                    actionLabel = label
+                )
+                if (!approval.allowed) return errorJson(approval.reason)
+
+                overlay.playSwipe(x1, y1, x2, y2, durationMs, label)
+                val ok = performSwipeGesture(x1, y1, x2, y2, durationMs)
+                delay(200)
+                overlay.setStatus("Gemini Bağlı", false)
+                JSONObject().apply { put("ok", ok); put("action", "swipe") }
+            }
+
+            "type_text" -> {
+                val text = args.optString("text", "")
+                val hasCoords = args.has("x") && args.has("y")
+                val (w, h) = getScreenSize()
+                val tx = if (hasCoords) args.optDouble("x").toFloat() else w * 0.5f
+                val ty = if (hasCoords) args.optDouble("y").toFloat() else h * 0.45f
+                val clearFirst = args.optBoolean("clear_first", true)
+                val submit = args.optBoolean("submit", false)
+                val preview = if (text.length > 26) text.take(25) + "..." else text
+                val label = args.optString("label", "Metin yaz: \"$preview\"")
+
+                val approval = checkPermissionAndPrompt(
+                    actionType = "type_text",
+                    targetX = tx,
+                    targetY = ty,
+                    activePkg = activePkg,
+                    isProtected = isProtected,
+                    isSettings = isSettings,
+                    actionLabel = label
+                )
+                if (!approval.allowed) return errorJson(approval.reason)
+
+                if (hasCoords) {
+                    overlay.playTapPulse(tx, ty, "Alana odaklanılıyor")
+                    delay(280)
+                    performTapGesture(tx, ty, 60L)
+                    delay(320)
+                }
+                overlay.setStatus("Yazılıyor...", false)
+                val ok = performUnicodeInput(text, clearFirst, submit)
+                overlay.setStatus("Gemini Bağlı", false)
+                JSONObject().apply { put("ok", ok); put("action", "type_text") }
+            }
+
+            "press_system_key" -> {
+                val key = args.optString("key", "")
+                val (w, h) = getScreenSize()
+                val approval = checkPermissionAndPrompt(
+                    actionType = "system_key",
+                    targetX = w * 0.5f,
+                    targetY = h * 0.82f,
+                    activePkg = activePkg,
+                    isProtected = isProtected,
+                    isSettings = isSettings,
+                    actionLabel = "Sistem tuşu: $key"
+                )
+                if (!approval.allowed) return errorJson(approval.reason)
+
+                overlay.setStatus("Tuş: $key", false)
+                val globalAction = when (key) {
+                    "back" -> GLOBAL_ACTION_BACK
+                    "home" -> GLOBAL_ACTION_HOME
+                    "recents" -> GLOBAL_ACTION_RECENTS
+                    "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
+                    "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
+                    else -> return errorJson("Bilinmeyen sistem tuşu: $key")
+                }
+                val ok = performGlobalAction(globalAction)
+                delay(220)
+                overlay.setStatus("Gemini Bağlı", false)
+                JSONObject().apply { put("ok", ok); put("key", key) }
+            }
+
+            "open_app" -> {
+                val query = args.optString("query", "").trim()
+                if (query.isBlank()) return errorJson("Uygulama adı veya paket adı boş.")
+                val match = resolveAppPackage(query)
+                    ?: return errorJson("Uygulama bulunamadı: $query")
+
+                val targetProtected = config.isProtectedApp(match.first)
+                val targetSettings = config.isSystemSettingsApp(match.first)
+                val (w, h) = getScreenSize()
+                val approval = checkPermissionAndPrompt(
+                    actionType = "open_app",
+                    targetX = w * 0.5f,
+                    targetY = h * 0.5f,
+                    activePkg = match.first,
+                    isProtected = targetProtected,
+                    isSettings = targetSettings,
+                    actionLabel = "Uygulama aç: ${match.second}"
+                )
+                if (!approval.allowed) return errorJson(approval.reason)
+
+                overlay.setStatus("Açılıyor: ${match.second}", targetProtected)
+                val launchIntent = packageManager.getLaunchIntentForPackage(match.first)
+                    ?: return errorJson("Uygulama başlatılamıyor: ${match.second}")
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(launchIntent)
+                delay(700)
+                overlay.setStatus("Gemini Bağlı", false)
+                JSONObject().apply {
+                    put("ok", true)
+                    put("package", match.first)
+                    put("app_name", match.second)
+                }
+            }
+
+            "wait_seconds" -> {
+                val secs = args.optDouble("seconds", 1.5).coerceIn(1.0, 5.0)
+                val returnScreen = args.optBoolean("return_screen", true)
+                overlay.setStatus("Bekleniyor...", false)
+                delay((secs * 1000).toLong())
+                if (returnScreen) {
+                    val pkg = rootInActiveWindow?.packageName?.toString() ?: currentForegroundPkg
+                    captureUiTree(true, pkg, config.isProtectedApp(pkg))
+                } else {
+                    JSONObject().apply { put("ok", true); put("waited_seconds", secs) }
+                }
+            }
+
+            else -> errorJson("Desteklenmeyen komut: $cmd")
+        }
+    }
+
+    private data class PermissionCheckResult(val allowed: Boolean, val reason: String = "")
+
+    private suspend fun checkPermissionAndPrompt(
+        actionType: String,
+        targetX: Float,
+        targetY: Float,
+        activePkg: String,
+        isProtected: Boolean,
+        isSettings: Boolean,
+        actionLabel: String
+    ): PermissionCheckResult {
+        val mode = config.permissionMode
+        val isDangerous = config.isDangerousLabel(actionLabel)
+
+        if (isProtected) {
+            if (mode == PermissionMode.RESTRICTIVE || !config.hasTempAllow(activePkg)) {
+                val decision = overlay.requestOnCursorApproval(
+                    targetX = targetX,
+                    targetY = targetY,
+                    title = "Bankacılık / Korumalı Uygulama",
+                    message = "Gemini şu işlemi yapmak istiyor: $actionLabel",
+                    isBankingOrProtected = true,
+                    allowTempOption = (mode != PermissionMode.RESTRICTIVE)
+                )
+                return when (decision) {
+                    ApprovalDecision.ALLOW_ONCE -> PermissionCheckResult(true)
+                    ApprovalDecision.ALLOW_5_MIN -> {
+                        config.grantTempAllow(activePkg)
+                        PermissionCheckResult(true)
+                    }
+                    ApprovalDecision.DENY -> PermissionCheckResult(false, "Kullanıcı korumalı uygulama işlemine izin vermedi.")
+                }
+            }
+            return PermissionCheckResult(true)
+        }
+
+        if (isSettings) {
+            val decision = overlay.requestOnCursorApproval(
+                targetX = targetX,
+                targetY = targetY,
+                title = "Sistem Ayarları Onayı",
+                message = "Ayarlarda şu işlem yapılacak: $actionLabel",
+                isBankingOrProtected = true,
+                allowTempOption = false
+            )
+            return if (decision == ApprovalDecision.DENY) {
+                PermissionCheckResult(false, "Kullanıcı sistem ayarları işlemine izin vermedi.")
+            } else {
+                PermissionCheckResult(true)
+            }
+        }
+
+        if (mode == PermissionMode.RESTRICTIVE) {
+            val decision = overlay.requestOnCursorApproval(
+                targetX = targetX,
+                targetY = targetY,
+                title = "Kısıtlayıcı Mod Onayı",
+                message = actionLabel,
+                isBankingOrProtected = false,
+                allowTempOption = false
+            )
+            return if (decision == ApprovalDecision.DENY) {
+                PermissionCheckResult(false, "Kullanıcı işlemi reddetti (Kısıtlayıcı mod).")
+            } else {
+                PermissionCheckResult(true)
+            }
+        }
+
+        if (mode == PermissionMode.SEMI_AUTO && (actionType == "type_text" || isDangerous)) {
+            val decision = overlay.requestOnCursorApproval(
+                targetX = targetX,
+                targetY = targetY,
+                title = "Yarı Otomatik Onay",
+                message = actionLabel,
+                isBankingOrProtected = isDangerous,
+                allowTempOption = false
+            )
+            return if (decision == ApprovalDecision.DENY) {
+                PermissionCheckResult(false, "Kullanıcı işlemi reddetti (Yarı otomatik mod).")
+            } else {
+                PermissionCheckResult(true)
+            }
+        }
+
+        return PermissionCheckResult(true)
+    }
+
+    private fun captureUiTree(includeNonInteractive: Boolean, activePkg: String, isProtected: Boolean): JSONObject {
+        val root = rootInActiveWindow ?: return errorJson("Aktif pencere okunamadı. Erişilebilirlik servisinin açık olduğundan emin olun.")
+        val (w, h) = getScreenSize()
+        val elements = JSONArray()
+        val shield = config.privacyShieldEnabled
+        val maxNodes = 110
+
+        fun traverse(node: AccessibilityNodeInfo?) {
+            if (node == null || elements.length() >= maxNodes) return
+            if (!node.isVisibleToUser) return
+
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            val validBounds = rect.width() > 4 && rect.height() > 4 && rect.right > 0 && rect.bottom > 0 && rect.left < w && rect.top < h
+
+            val isPass = PrivacyMasker.isPasswordNode(node)
+            val text = PrivacyMasker.sanitizeNodeText(node, node.text?.toString(), shield)
+            val desc = PrivacyMasker.sanitizeNodeText(node, node.contentDescription?.toString(), shield)
+            val interactive = node.isClickable || node.isEditable || node.isCheckable || node.isScrollable
+
+            if (validBounds && (interactive || (includeNonInteractive && (text.isNotBlank() || desc.isNotBlank())))) {
+                val item = JSONObject().apply {
+                    if (text.isNotBlank()) put("text", text.take(120))
+                    if (desc.isNotBlank() && desc != text) put("desc", desc.take(120))
+                    if (isPass && shield) put("password", true)
+                    val cls = node.className?.toString()?.substringAfterLast('.') ?: ""
+                    if (cls.isNotBlank()) put("type", cls)
+                    val cx = ((rect.left + rect.right) / 2).coerceIn(1, w - 1)
+                    val cy = ((rect.top + rect.bottom) / 2).coerceIn(1, h - 1)
+                    put("center", JSONArray().apply { put(cx); put(cy) })
+                    put("bounds", JSONArray().apply { put(rect.left); put(rect.top); put(rect.right); put(rect.bottom) })
+                    if (node.isClickable) put("clickable", true)
+                    if (node.isEditable) put("editable", true)
+                    if (node.isScrollable) put("scrollable", true)
+                }
+                elements.put(item)
+            }
+
+            for (i in 0 until node.childCount) {
+                if (elements.length() >= maxNodes) break
+                val child = node.getChild(i)
+                traverse(child)
+                child?.recycle()
+            }
+        }
+
+        traverse(root)
+        root.recycle()
+        overlay.setStatus("Gemini Bağlı", false)
+
+        return JSONObject().apply {
+            put("ok", true)
+            put("package", activePkg)
+            put("is_protected_app", isProtected)
+            put("privacy_shield", shield)
+            put("screen_width", w)
+            put("screen_height", h)
+            put("element_count", elements.length())
+            put("elements", elements)
+        }
+    }
+
+    private fun findNodeLabelAt(x: Int, y: Int): String {
+        val root = rootInActiveWindow ?: return ""
+        var best = ""
+        var bestArea = Int.MAX_VALUE
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null || !node.isVisibleToUser) return
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.contains(x, y)) {
+                val area = rect.width() * rect.height()
+                val label = PrivacyMasker.sanitizeNodeText(
+                    node,
+                    node.text?.toString()?.takeIf { it.isNotBlank() } ?: node.contentDescription?.toString(),
+                    config.privacyShieldEnabled
+                )
+                if (label.isNotBlank() && area < bestArea) {
+                    bestArea = area
+                    best = label.take(40)
+                }
+                for (i in 0 until node.childCount) {
+                    val c = node.getChild(i)
+                    walk(c)
+                    c?.recycle()
+                }
+            }
+        }
+        walk(root)
+        root.recycle()
+        return best
+    }
+
+    private suspend fun performTapGesture(x: Float, y: Float, durationMs: Long): Boolean {
+        val (w, h) = getScreenSize()
+        val cx = x.coerceIn(1f, (w - 1).toFloat())
+        val cy = y.coerceIn(1f, (h - 1).toFloat())
+        val path = Path().apply { moveTo(cx, cy) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(40L, 4000L))
+        return dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
+    }
+
+    private suspend fun performSwipeGesture(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean {
+        val (w, h) = getScreenSize()
+        val sx = x1.coerceIn(1f, (w - 1).toFloat())
+        val sy = y1.coerceIn(1f, (h - 1).toFloat())
+        val ex = x2.coerceIn(1f, (w - 1).toFloat())
+        val ey = y2.coerceIn(1f, (h - 1).toFloat())
+        val path = Path().apply {
+            moveTo(sx, sy)
+            lineTo(ex, ey)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(100L, 3000L))
+        return dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
+    }
+
+    private suspend fun dispatchGestureSuspend(gesture: GestureDescription): Boolean {
+        val def = CompletableDeferred<Boolean>()
+        val started = dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                if (!def.isCompleted) def.complete(true)
+            }
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                if (!def.isCompleted) def.complete(false)
+            }
+        }, null)
+        if (!started) return false
+        return def.await()
+    }
+
+    private fun performUnicodeInput(text: String, clearFirst: Boolean, submit: Boolean): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root)
+        if (focused == null) {
+            root.recycle()
+            return false
+        }
+        val finalText = if (clearFirst) text else (focused.text?.toString().orEmpty() + text)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, finalText)
+        }
+        var ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+
+        if (!ok) {
+            try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val prevClip = cm.primaryClip
+                cm.setPrimaryClip(ClipData.newPlainText("gemini_input", text))
+                ok = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                if (prevClip != null) cm.setPrimaryClip(prevClip)
+            } catch (_: Exception) {}
+        }
+
+        if (submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        focused.recycle()
+        root.recycle()
+        return ok
+    }
+
+    private fun findFirstEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isEditable && node.isVisibleToUser) return AccessibilityNodeInfo.obtain(node)
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i)
+            val found = findFirstEditable(child)
+            child?.recycle()
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun resolveAppPackage(query: String): Pair<String, String>? {
+        val q = query.lowercase()
+        val pm = packageManager
+        val launchIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = pm.queryIntentActivities(launchIntent, 0)
+        for (ri in apps) {
+            val pkg = ri.activityInfo.packageName
+            if (pkg.equals(q, ignoreCase = true)) {
+                return pkg to ri.loadLabel(pm).toString()
+            }
+        }
+        var partial: Pair<String, String>? = null
+        for (ri in apps) {
+            val pkg = ri.activityInfo.packageName
+            val label = ri.loadLabel(pm).toString()
+            if (label.equals(query, ignoreCase = true)) return pkg to label
+            if (partial == null && (label.lowercase().contains(q) || pkg.lowercase().contains(q))) {
+                partial = pkg to label
+            }
+        }
+        return partial
+    }
+
+    private fun getScreenSize(): Pair<Int, Int> {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = wm.currentWindowMetrics.bounds
+            b.width() to b.height()
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(dm)
+            dm.widthPixels to dm.heightPixels
+        }
+    }
+
+    private fun errorJson(msg: String): JSONObject = JSONObject().apply {
+        put("ok", false)
+        put("error", msg)
+    }
+}
